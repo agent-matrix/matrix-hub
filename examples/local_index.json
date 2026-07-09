@@ -1,5 +1,6 @@
 {
   "manifests": [
-    "examples/manifests/watsonx.manifest.json"
+    "examples/manifests/watsonx.manifest.json",
+    "examples/manifests/xquik.mcp-server.manifest.json"
   ]
 }

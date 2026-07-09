@@ -49,7 +49,8 @@ DERIVE_TOOLS_FROM_MCP=true
 ```
 examples/
 ├─ manifests/
-│  └─ watsonx.manifest.json         # Example MCP server manifest (base URL; scripts patch to /sse)
+│  ├─ watsonx.manifest.json         # Example local SSE MCP server manifest
+│  └─ xquik.mcp-server.manifest.json # Example hosted HTTP MCP server manifest
 ├─ index.json                        # Remote-style index (use relative paths!)
 ├─ local_index.json                  # File index for Option C
 ├─ start-watsonx-agent.sh            # Helper to run the Watsonx agent locally
@@ -134,7 +135,8 @@ bash examples/serve_and_ingest_watsonx.sh
 ```json
 {
   "manifests": [
-    "examples/manifests/watsonx.manifest.json"
+    "examples/manifests/watsonx.manifest.json",
+    "examples/manifests/xquik.mcp-server.manifest.json"
   ]
 }
 ```
@@ -164,7 +166,8 @@ bash examples/ingest_local_index.sh
 ```json
 {
   "manifests": [
-    "examples/manifests/watsonx.manifest.json"
+    "examples/manifests/watsonx.manifest.json",
+    "examples/manifests/xquik.mcp-server.manifest.json"
   ]
 }
 ```
