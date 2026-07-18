@@ -1,4 +1,4 @@
-# API — Endpoints
+# API - Endpoints
 
 Base URL defaults to `http://localhost:443`.
 
@@ -331,8 +331,8 @@ Bulk delete pending MCP servers.
 * `scripts/verify_token.sh`
   Verifies your Hub → Gateway auth and lists `/servers` and `/gateways` on MCP-Gateway.
 
-* `examples/register_watsonx_local_via_hub.sh`
-  Pushes an inline `mcp_server` manifest to the Hub and triggers `/remotes/sync` (which registers the server into MCP-Gateway).
+* `examples/ingest_local_index.sh`
+  Loads the local example index and posts each manifest to the Hub's `/catalog/install` endpoint.
 
 ---
 
@@ -372,9 +372,9 @@ If you run the Gateway locally, use the Gateway’s own API (auth header from `s
 
 ## Environment
 
-* `API_TOKEN` — enables admin protection on mutating routes.
-* `MATRIX_REMOTES` — CSV or JSON array of index URLs; used to seed remotes when empty.
-* `DATA_DIR` / `DB_PATH` — where `catalog.sqlite` is stored (deployment-specific).
+* `API_TOKEN` - enables admin protection on mutating routes.
+* `MATRIX_REMOTES` - CSV or JSON array of index URLs; used to seed remotes when empty.
+* `DATA_DIR` / `DB_PATH` - where `catalog.sqlite` is stored (deployment-specific).
 * Gateway auth used by the Hub (for sync): `MCP_GATEWAY_URL`, `JWT_SECRET_KEY`, `BASIC_AUTH_USERNAME`, `MCP_GATEWAY_TOKEN`.
 
 ---
