@@ -40,7 +40,7 @@ MCP_GATEWAY_TOKEN=<your-admin-JWT-or-Bearer-token>
 DERIVE_TOOLS_FROM_MCP=true
 ```
 
-> **Why `/sse`?** Historically, some installers rewrote SSE bases to `/messages/`. All scripts below **force** `server.url` to end in `/sse` and **remove** `transport` to prevent rewrites and 4xx/5xx on registration.
+> **Why `/sse`?** Historically, some installers rewrote SSE bases to `/messages/`. The scripts normalize only manifests that declare `transport: "SSE"`; other transports keep their endpoint and transport metadata.
 
 ---
 
@@ -105,8 +105,8 @@ What it does:
 2. Loads `examples/index.json` (**use relative paths**; see §5).
 3. For each manifest:
 
-   * Patches URL → **`/sse`**, removes `transport`.
-   * (Non-fatal) preflights the SSE URL.
+   * Normalizes declared SSE URLs to **`/sse`** and removes their `transport` field.
+   * Preserves non-SSE endpoints and transport metadata.
    * Calls MatrixHub **`/catalog/install`** (auth auto-detected; HTTP/HTTPS on `:443` auto-probed).
 
 Run:
@@ -147,7 +147,7 @@ What it does:
 
 1. Reads `examples/local_index.json`.
 2. Resolves each manifest (supports file paths and http(s) URLs).
-3. Patches URL → **`/sse`** and removes `transport`.
+3. Normalizes declared SSE URLs and preserves non-SSE transports.
 4. Calls MatrixHub **`/catalog/install`** for each manifest.
 
 Run:
@@ -213,7 +213,7 @@ bash examples/ingest_local_index.sh
 }
 ```
 
-> The scripts **change** `url` → `http://127.0.0.1:6288/sse` and **remove** `transport` before posting anywhere.
+> The scripts change this declared SSE URL to `http://127.0.0.1:6288/sse` and remove its `transport` field. They preserve non-SSE manifests.
 
 ---
 
@@ -306,7 +306,7 @@ All actual HTTP calls are done via the internal `gateway_client.py`, with retrie
 
 * Keep `/catalog/install` fast under reverse proxies: off-path heavy work, **202 + status polling**, or bounded parallel upserts.
   (We already apply small, safe parallelism in `gateway_client.py` for bulk resources/prompts.)
-* Always normalize SSE URLs to **`/sse`** and **remove `transport`** if you’re posting manifests yourself.
+* Normalize only declared SSE URLs to **`/sse`**. Preserve all other transports.
 * Prefer **relative** manifest refs in indexes (lets local servers rewrite ports transparently).
 
 ---

@@ -233,25 +233,28 @@ for RAW in "${RAW_MANIFESTS[@]}"; do
     echo "    ⚠️  Skipping: manifest missing .mcp_registration.server.url"; continue
   fi
 
-  BASE_URL="${BASE_URL%/}"; SSE_URL="${BASE_URL}/sse"
+  TRANSPORT="$(jq -r '.mcp_registration.server.transport // empty | ascii_upcase' <<<"$MANIFEST")"
+  if [[ "$TRANSPORT" == "SSE" ]]; then
+    ENDPOINT_URL="${BASE_URL%/}/sse"
 
-  # Gentle SSE preflight (non-fatal)
-  set +e +o pipefail
-  status="$(curl -sS -I --connect-timeout 1 --max-time 2 "$SSE_URL" 2>/dev/null | head -n1 | awk '{print $2}')"
-  if [[ -z "${status:-}" ]]; then
-    status="$(curl -sS -N --connect-timeout 1 --max-time 2 -D- -o /dev/null "$SSE_URL" 2>/dev/null | head -n1 | awk '{print $2}')"
+    # Gentle SSE preflight (non-fatal)
+    set +e +o pipefail
+    status="$(curl -sS -I --connect-timeout 1 --max-time 2 "$ENDPOINT_URL" 2>/dev/null | head -n1 | awk '{print $2}')"
+    if [[ -z "${status:-}" ]]; then
+      status="$(curl -sS -N --connect-timeout 1 --max-time 2 -D- -o /dev/null "$ENDPOINT_URL" 2>/dev/null | head -n1 | awk '{print $2}')"
+    fi
+    set -e -o pipefail
+    [[ "${status:-}" =~ ^2[0-9][0-9]$ ]] && echo "    ⏱ SSE preflight ok (HTTP $status)" || echo "    ⏱ SSE preflight non-2xx (${status:-timeout}) — continuing"
+
+    # Keep the existing SSE compatibility rewrite.
+    PATCHED="$(jq --arg url "$ENDPOINT_URL" '
+      .mcp_registration.server.url = $url
+      | del(.mcp_registration.server.transport)
+    ' <<<"$MANIFEST")"
+  else
+    ENDPOINT_URL="$BASE_URL"
+    PATCHED="$MANIFEST"
   fi
-  set -e -o pipefail
-  [[ "${status:-}" =~ ^2[0-9][0-9]$ ]] && echo "    ⏱ SSE preflight ok (HTTP $status)" || echo "    ⏱ SSE preflight non-2xx (${status:-timeout}) — continuing"
-
-  # Patch: force /sse and drop transport
-  PATCHED="$(jq --arg url "$SSE_URL" '
-    . as $root
-    | ($root
-       | .mcp_registration.server.url = $url
-       | if .mcp_registration.server.transport then del(.mcp_registration.server.transport) else . end
-      )
-  ' <<<"$MANIFEST")"
 
   # Install into Matrix Hub
   echo "    📦 Installing $ENTITY_UID via $HUB_URL/catalog/install"
@@ -354,7 +357,7 @@ for RAW in "${RAW_MANIFESTS[@]}"; do
       done
     fi
 
-    # 4) Federated Gateway → /sse
+    # 4) Federated Gateway
     if [[ -n "${TOOL_ID:-}" ]]; then TOOLS_JSON="$(jq -n --arg t "$TOOL_ID" '[ $t ]')"; else TOOLS_JSON="[]"; fi
     if [[ ${#RESOURCE_IDS[@]} -gt 0 ]]; then
       RIDS_JSON="$(printf '%s\n' "${RESOURCE_IDS[@]}" | jq -R . | jq -s 'map(tonumber)')"
@@ -366,7 +369,7 @@ for RAW in "${RAW_MANIFESTS[@]}"; do
     GW_NAME="$(jq -r '.mcp_registration.server.name // "watsonx-mcp"' <<<"$PATCHED")"
     GW_DESC="$(jq -r '.mcp_registration.server.description // ""' <<<"$PATCHED")"
     GW_PAY="$(
-      jq -n --arg name "$GW_NAME" --arg desc "$GW_DESC" --arg url "$SSE_URL" \
+      jq -n --arg name "$GW_NAME" --arg desc "$GW_DESC" --arg url "$ENDPOINT_URL" \
             --argjson tools "$TOOLS_JSON" --argjson resources "$RIDS_JSON" --argjson prompts "$PIDS_JSON" '
         {name:$name, description:$desc, url:$url,
          associated_tools:$tools, associated_resources:$resources, associated_prompts:$prompts}'
