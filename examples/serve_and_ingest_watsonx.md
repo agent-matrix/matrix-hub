@@ -1,6 +1,6 @@
 # Matrix Hub ⇄ MCP-Gateway ingestion & registration — **Definitive How-To**
 
-Below is a clean, battle-tested flow for getting your **Watsonx MCP server** (or any MCP server) into **Matrix Hub** and **MCP-Gateway**, using your `index.json` and `manifest`. It captures all the fixes we made (SSE normalization, port rewrites, HTTP/HTTPS detection, idempotent upserts, auth, and numeric IDs).
+Below is a clean, battle-tested flow for getting your **Watsonx MCP server** (or any MCP server) into **Matrix Hub** and **MCP-Gateway**, using your `index.json` and `manifest`. It covers transport-aware SSE normalization, port rewrites, HTTP/HTTPS detection, idempotent upserts, auth, and numeric IDs.
 
 ---
 
@@ -43,7 +43,7 @@ Below is a clean, battle-tested flow for getting your **Watsonx MCP server** (or
 
 ### `examples/manifests/watsonx.manifest.json`
 
-> Keep `server.url` pointing to the **base** (no `/sse`). The scripts will enforce `/sse` and drop `transport` to avoid the Hub’s `/messages/` rewrite.
+> Keep an SSE `server.url` pointing to the **base** (no `/sse`). The scripts enforce `/sse` and drop `transport` only when the manifest declares SSE.
 
 ```json
 {
@@ -88,7 +88,7 @@ Below is a clean, battle-tested flow for getting your **Watsonx MCP server** (or
 
 ### A) **Serve + Hub install** (recommended for dev)
 
-Runs a tiny HTTP server to expose your repo, reads `index.json`, preflights SSE, **patches URL → `/sse`**, **removes `transport`**, then posts to Hub `/catalog/install`.
+Runs a tiny HTTP server to expose your repo, reads `index.json`, normalizes declared SSE manifests, preserves other transports, then posts to Hub `/catalog/install`.
 
 ```bash
 bash examples/serve_and_ingest_watsonx.sh
@@ -122,7 +122,7 @@ bash examples/serve_and_ingest_watsonx.sh
    ✅ install ok
 ```
 
-> If you want to **only** send manifests (no local server) use `examples/ingest_local_index.sh` with a local `examples/local_index.json`. It performs the same patching and posting to Hub, but loads manifests directly from disk.
+> If you want to **only** send manifests (no local server) use `examples/ingest_local_index.sh` with a local `examples/local_index.json`. It performs the same transport-aware normalization and posting to Hub, but loads manifests directly from disk.
 
 ---
 
@@ -168,7 +168,7 @@ bash examples/install_watsonx_local.sh
 
 ## 3) Why the scripts rewrite `/sse` and ports
 
-* **SSE endpoint**: Your gateway expects an SSE stream URL (e.g., `http://127.0.0.1:6288/sse`). If manifests carry `transport=SSE`, Hub historically rewrote to `/messages/`. To avoid this, we **force `/sse`** and **remove `transport`**.
+* **SSE endpoint**: Your gateway expects an SSE stream URL (e.g., `http://127.0.0.1:6288/sse`). If manifests carry `transport=SSE`, Hub historically rewrote to `/messages/`. To avoid this, the helpers force `/sse` and remove `transport` only for declared SSE manifests.
 * **Port rewrites**: If `examples/index.json` hard-codes `http://127.0.0.1:8000/...` but port 8000 is taken, the server picks 8001+ and rewrites references so the fetch **doesn’t 404**. That’s why your index should use **relative paths**.
 
 ---
@@ -278,7 +278,7 @@ bash examples/ingest_local_index.sh
 
   * **Off-path** heavy work (e.g., background job) and return **202 + status polling**; or
   * **Parallelize** resource/prompt upserts (bounded workers); our `gateway_client.py` already does safe, minor parallelization.
-* Always **normalize SSE URL** to `/sse` and **remove `transport`** client-side to avoid accidental `/messages/` rewrites.
+* Normalize declared SSE URLs to `/sse` and remove their `transport` field. Preserve all other transports.
 * Prefer **relative** manifest refs in indexes to allow on-the-fly port rewrites.
 
 ---
@@ -334,5 +334,4 @@ You have two clean options:
   That way, if the helper server lands on 8001, links still resolve.
 
 * Ensure the agent is up on **6288/sse** (your logs show it is), and the Hub is reachable on **443**.
-
 

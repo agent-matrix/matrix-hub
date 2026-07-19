@@ -187,17 +187,23 @@ for RAW in "${MANIFESTS[@]}"; do
   MANIFEST="$(curl -fsSL "$MURL" || true)"; [[ -z "$MANIFEST" ]] && { echo "   ✖ fetch failed"; continue; }
 
   BASE="$(jq -r '.mcp_registration.server.url // empty' <<<"$MANIFEST")"; [[ -z "$BASE" ]] && { echo "   ⚠ no server.url"; continue; }
-  BASE="${BASE%/}"; SSE="${BASE}/sse"
+  TRANSPORT="$(jq -r '.mcp_registration.server.transport // empty | ascii_upcase' <<<"$MANIFEST")"
+  if [[ "$TRANSPORT" == "SSE" ]]; then
+    ENDPOINT="${BASE%/}/sse"
 
-  # Preflight SSE
-  echo "   ⏱ Preflight SSE: $SSE"
-  set +e +o pipefail
-  st="$(curl -sS -I --connect-timeout 1 --max-time 2 "$SSE" 2>/dev/null | head -n1 | awk '{print $2}')"
-  [[ -z "${st:-}" ]] && st="$(curl -sS -N --connect-timeout 1 --max-time 2 -D- -o /dev/null "$SSE" 2>/dev/null | head -n1 | awk '{print $2}')"
-  set -e -o pipefail
-  [[ "${st:-}" =~ ^2[0-9][0-9]$ ]] && echo "   ✓ SSE reachable (HTTP $st)" || echo "   ⚠ SSE preflight non-2xx (${st:-timeout}). Continuing…"
+    # Preflight SSE
+    echo "   ⏱ Preflight SSE: $ENDPOINT"
+    set +e +o pipefail
+    st="$(curl -sS -I --connect-timeout 1 --max-time 2 "$ENDPOINT" 2>/dev/null | head -n1 | awk '{print $2}')"
+    [[ -z "${st:-}" ]] && st="$(curl -sS -N --connect-timeout 1 --max-time 2 -D- -o /dev/null "$ENDPOINT" 2>/dev/null | head -n1 | awk '{print $2}')"
+    set -e -o pipefail
+    [[ "${st:-}" =~ ^2[0-9][0-9]$ ]] && echo "   ✓ SSE reachable (HTTP $st)" || echo "   ⚠ SSE preflight non-2xx (${st:-timeout}). Continuing…"
 
-  PATCHED="$(jq --arg url "$SSE" '.mcp_registration.server.url=$url | del(.mcp_registration.server.transport)' <<<"$MANIFEST")"
+    PATCHED="$(jq --arg url "$ENDPOINT" '.mcp_registration.server.url=$url | del(.mcp_registration.server.transport)' <<<"$MANIFEST")"
+  else
+    ENDPOINT="$BASE"
+    PATCHED="$MANIFEST"
+  fi
 
   # 1) Install into Matrix Hub
   ENTITY_UID="$(jq -r '"\(.type):\(.id)@\(.version)"' <<<"$MANIFEST")"
@@ -294,7 +300,7 @@ for RAW in "${MANIFESTS[@]}"; do
   if [[ ${#PR_IDS[@]}  -gt 0 ]]; then PIDS_JSON="$(printf '%s\n' "${PR_IDS[@]}"  | jq -R . | jq -s 'map(tonumber)')"; else PIDS_JSON="[]"; fi
 
   GW_PAY="$(jq -n \
-     --arg name "$GW_NAME" --arg desc "$GW_DESC" --arg url "$SSE" \
+     --arg name "$GW_NAME" --arg desc "$GW_DESC" --arg url "$ENDPOINT" \
      --argjson tools "$TOOLS_JSON" --argjson resources "$RIDS_JSON" --argjson prompts "$PIDS_JSON" \
      '{name:$name, description:$desc, url:$url, associated_tools:$tools, associated_resources:$resources, associated_prompts:$prompts}')"
 

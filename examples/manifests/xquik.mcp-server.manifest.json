@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "type": "mcp_server",
+  "id": "xquik",
+  "name": "Xquik MCP Server",
+  "version": "2.5.4",
+  "summary": "Hosted MCP endpoint with 118 operations through 2 tools and OAuth 2.1.",
+  "description": "Xquik exposes a hosted Streamable HTTP MCP endpoint for X search, analytics, monitoring, webhooks, and approval-gated publishing workflows. Xquik is an independent third-party service. Not affiliated with X Corp.",
+  "license": "MIT",
+  "homepage": "https://docs.xquik.com/mcp/overview",
+  "source_url": "https://github.com/Xquik-dev/x-twitter-scraper",
+  "capabilities": [
+    "x-search",
+    "tweet-analytics",
+    "monitoring",
+    "webhooks",
+    "approval-gated-publishing"
+  ],
+  "tags": [
+    "xquik",
+    "mcp",
+    "x-twitter",
+    "social-media",
+    "automation"
+  ],
+  "compatibility": {
+    "frameworks": [
+      "mcp",
+      "matrix-hub"
+    ],
+    "providers": [
+      "xquik"
+    ],
+    "runtime": "hosted"
+  },
+  "artifacts": [
+    {
+      "kind": "other",
+      "spec": {
+        "url": "https://xquik.com/mcp",
+        "transport": "streamable-http"
+      }
+    }
+  ],
+  "endpoints": {
+    "mcp": "https://xquik.com/mcp",
+    "manifest": "https://xquik.com/.well-known/mcp.json"
+  },
+  "readme_url": "https://docs.xquik.com/mcp/overview",
+  "examples": [
+    "Set XQUIK_API_KEY in the host environment, then connect to https://xquik.com/mcp with the x-api-key header.",
+    "Use OAuth 2.1 discovery when the MCP client supports browser authorization.",
+    "Keep publish, reply, follow, and schedule actions behind explicit user approval."
+  ],
+  "mcp_registration": {
+    "server": {
+      "name": "com.xquik/mcp",
+      "description": "Hosted Xquik MCP endpoint with 118 operations through 2 tools.",
+      "transport": "HTTP",
+      "url": "https://xquik.com/mcp",
+      "associated_tools": [
+        "xquik"
+      ],
+      "associated_resources": [
+        "xquik-mcp-manifest"
+      ],
+      "associated_prompts": []
+    },
+    "resources": [
+      {
+        "id": "xquik-mcp-manifest",
+        "name": "Xquik MCP manifest",
+        "type": "url",
+        "uri": "https://xquik.com/.well-known/mcp.json"
+      }
+    ],
+    "prompts": []
+  }
+}

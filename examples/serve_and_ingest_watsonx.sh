@@ -129,9 +129,14 @@ PY
   MANIFEST="$(curl -fsSL "$MURL" || true)"; [[ -z "$MANIFEST" ]] && { echo "   ✖ fetch failed"; continue; }
 
   BASE="$(jq -r '.mcp_registration.server.url // empty' <<<"$MANIFEST")"; [[ -z "$BASE" ]] && { echo "   ⚠ no server.url"; continue; }
-  BASE="${BASE%/}"; SSE="${BASE}/sse"
-
-  PATCHED="$(jq --arg url "$SSE" '.mcp_registration.server.url=$url | del(.mcp_registration.server.transport)' <<<"$MANIFEST")"
+  TRANSPORT="$(jq -r '.mcp_registration.server.transport // empty | ascii_upcase' <<<"$MANIFEST")"
+  if [[ "$TRANSPORT" == "SSE" ]]; then
+    ENDPOINT="${BASE%/}/sse"
+    PATCHED="$(jq --arg url "$ENDPOINT" '.mcp_registration.server.url=$url | del(.mcp_registration.server.transport)' <<<"$MANIFEST")"
+  else
+    ENDPOINT="$BASE"
+    PATCHED="$MANIFEST"
+  fi
 
   # Use a non-reserved variable name (avoid UID)
   ENTITY_UID="$(jq -r '"\(.type):\(.id)@\(.version)"' <<<"$MANIFEST")"
