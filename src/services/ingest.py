@@ -167,7 +167,7 @@ def _ingest_remote(remote: str, db: Session, do_embed: bool) -> RemoteIngestResu
     log = logging.getLogger("ingest")
 
     log.debug("ingest.fetch.index", extra={"remote": remote})
-    index = _fetch_json(remote)
+    index = _expand_shards(_fetch_json(remote), remote)
     manifest_urls = _extract_manifest_urls(index, base=remote)
 
     res = RemoteIngestResult(manifests_seen=len(manifest_urls))
@@ -309,6 +309,33 @@ def _fetch_json(url: str) -> Dict[str, Any]:
         r = client.get(url)
         r.raise_for_status()
         return r.json()
+
+
+def _expand_shards(index: Dict[str, Any], remote: str) -> Dict[str, Any]:
+    """Follow a sharded catalog index (format matrixhub-catalog-index/2).
+
+    The catalog's index.json became a header listing index/<type>-<hex>.json
+    shard files once a single file exceeded GitHub's 100 MB limit. Shards are
+    fetched relative to the index URL, checked against their sha256 and merged
+    back into the familiar {"items": [...], "manifests": [...]} shape. Indexes
+    without "shards" are returned unchanged.
+    """
+    if not isinstance(index, dict) or not isinstance(index.get("shards"), list):
+        return index
+    items: List[Any] = []
+    manifests: List[Any] = []
+    with httpx.Client(timeout=60.0, http2=True) as client:
+        for s in index["shards"]:
+            r = client.get(urljoin(remote, s["path"]))
+            r.raise_for_status()
+            if s.get("sha256") and hashlib.sha256(r.content).hexdigest() != s["sha256"]:
+                raise ValueError(f"catalog shard {s['path']} does not match its checksum; retry later")
+            shard = r.json()
+            items.extend(shard.get("items") or [])
+            manifests.extend(shard.get("manifests") or [])
+    out = {k: v for k, v in index.items() if k not in ("shards", "format")}
+    out["items"], out["manifests"] = items, manifests
+    return out
 
 
 def _fetch_text(url: str) -> str:
