@@ -37,7 +37,8 @@ from ..db import session_scope
 # Search & embedding utilities
 from .search.chunking import split_text  # type: ignore
 from .search.backends import embedder, vector, blobstore  # type: ignore
-from ..db import save_entity
+from ..db import apply_catalog_identity, save_entity
+from . import sync_state
 
 log = logging.getLogger("ingest")
 
@@ -70,8 +71,11 @@ def ingest_all(remotes: Optional[List[str]] = None, do_embed: bool = True) -> In
                 stats.manifests_seen += rs.manifests_seen
                 stats.entities_upserted += rs.entities_upserted
                 stats.embeddings_upserted += rs.embeddings_upserted
-            except Exception:
+                stats.errors += rs.errors
+                sync_state.record_result(remote, rs)
+            except Exception as exc:
                 stats.errors += 1
+                sync_state.record_failure(remote, exc)
                 log.exception("Ingest failed for remote: %s", remote)
 
     log.info(
@@ -88,18 +92,26 @@ class RemoteIngestResult:
     manifests_seen: int = 0
     entities_upserted: int = 0
     embeddings_upserted: int = 0
+    # Manifests that could not be fetched or saved (validation skips excluded).
+    # Any error keeps the source's last successful sync time unchanged.
+    errors: int = 0
+    index_generated_at: Optional[str] = None
 
 
 # ----------------------------------------------------------------------
 # Internal: concurrent fetch/parse/validate (no DB work in threads)
 # ----------------------------------------------------------------------
-def _prefetch_manifests(manifest_urls: List[str]) -> List[tuple[str, Dict[str, Any]]]:
+def _prefetch_manifests(
+    manifest_urls: List[str], errors: Optional[List[str]] = None
+) -> List[tuple[str, Dict[str, Any]]]:
     """
     Fetch+parse+validate manifests concurrently. Returns list of (url, manifest).
+    URLs that failed to fetch (not validation skips) are appended to `errors`.
     DB writes are intentionally NOT done here to keep Session usage single-threaded.
     """
     max_workers = max(1, int(getattr(settings, "INGEST_MAX_FETCH_WORKERS", 8)))
     results: List[tuple[str, Dict[str, Any]]] = []
+    errors = errors if errors is not None else []
 
     def worker(u: str) -> tuple[str, Optional[Dict[str, Any]], Optional[str], bool]:
         # (url, manifest_or_none, error_message_or_none, is_skip)
@@ -127,9 +139,11 @@ def _prefetch_manifests(manifest_urls: List[str]) -> List[tuple[str, Dict[str, A
                     if is_skip:
                         log.warning("ingest.skip", extra={"url": url, "reason": err})
                     else:
+                        errors.append(url)
                         # keep parity with previous logging: log.exception on generic failure
                         log.exception("ingest.manifest.error", extra={"url": url, "reason": err})
             except Exception as e:
+                errors.append(u)
                 # Extremely rare: failure in worker result retrieval
                 log.exception("ingest.manifest.error", extra={"url": u, "reason": str(e)})
 
@@ -157,13 +171,17 @@ def _ingest_remote(remote: str, db: Session, do_embed: bool) -> RemoteIngestResu
     manifest_urls = _extract_manifest_urls(index, base=remote)
 
     res = RemoteIngestResult(manifests_seen=len(manifest_urls))
+    generated = index.get("generated_at") if isinstance(index, dict) else None
+    res.index_generated_at = str(generated) if generated else None
     log.info(
         "ingest.index.parsed",
         extra={"remote": remote, "manifests_found": len(manifest_urls)},
     )
 
     # NEW: fetch/parse/validate manifests concurrently (network-bound)
-    fetched: List[tuple[str, Dict[str, Any]]] = _prefetch_manifests(manifest_urls)
+    fetch_errors: List[str] = []
+    fetched: List[tuple[str, Dict[str, Any]]] = _prefetch_manifests(manifest_urls, fetch_errors)
+    res.errors += len(fetch_errors)
 
     # Process sequentially for DB safety
     for m_url, manifest in fetched:
@@ -192,6 +210,7 @@ def _ingest_remote(remote: str, db: Session, do_embed: bool) -> RemoteIngestResu
 
             # 2) Then continue with field‐mapping & enrichment (also sets source_url)
             entity = _upsert_entity_from_manifest(manifest, db=db, source_url=m_url)
+            apply_catalog_identity(entity, manifest, db, origin="catalog")
             log.debug("ingest.entity.upserted", extra={"uid": getattr(entity, "uid", None)})
 
             res.entities_upserted += 1
@@ -260,6 +279,7 @@ def _ingest_remote(remote: str, db: Session, do_embed: bool) -> RemoteIngestResu
         except SkipManifest as sk:
             log.warning("ingest.skip", extra={"url": m_url, "reason": str(sk)})
         except Exception:
+            res.errors += 1
             log.exception("ingest.manifest.error", extra={"url": m_url})
 
     # Commit at the end to persist everything we did
@@ -547,6 +567,7 @@ def ingest_index(db: Session, index_url: str) -> Dict[str, Any]:
     log.info("ingest.start", extra={"remote": index_url})
     try:
         res = _ingest_remote(index_url, db=db, do_embed=True)
+        sync_state.record_result(index_url, res)
         log.info(
             "ingest.end",
             extra={
@@ -557,7 +578,8 @@ def ingest_index(db: Session, index_url: str) -> Dict[str, Any]:
             },
         )
         return res
-    except Exception:
+    except Exception as exc:
+        sync_state.record_failure(index_url, exc)
         log.exception("ingest.error", extra={"remote": index_url})
         raise
 

@@ -22,13 +22,16 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Generator, Optional
 
-from sqlalchemy import create_engine, event, text
+from datetime import datetime, timezone
+
+from sqlalchemy import create_engine, event, func, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.config import settings
 from src.models import Entity  # ensure models module is on PYTHONPATH
+from src.utils.entity_identity import content_hash, entity_key
 
 log = logging.getLogger("db")
 
@@ -265,6 +268,46 @@ def _coalesce(new, old):
 
 # --- helpers ---------------------------------------------------------------
 
+def _now() -> datetime:
+    """Clock used for freshness fields (tests replace it)."""
+    return datetime.now(timezone.utc)
+
+
+def apply_catalog_identity(
+    entity: Entity,
+    manifest: dict,
+    session: Session,
+    *,
+    origin: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> None:
+    """Maintain first-seen and content-change tracking for one entity row.
+
+    * first_seen_at is set once: to the earliest first_seen_at of another
+      version of the same logical entity, else to now. Re-imports never
+      change it, so "recently added" only moves for genuinely new entities.
+    * content_updated_at moves only when the manifest content hash changes.
+      A row that predates hash tracking gets its hash without a bump.
+    """
+    now = now or _now()
+    key = entity_key(entity.type or manifest.get("type") or "", manifest.get("id") or entity.uid)
+    entity.entity_key = key
+    if entity.first_seen_at is None:
+        earliest = (
+            session.query(func.min(Entity.first_seen_at))
+            .filter(Entity.entity_key == key, Entity.uid != entity.uid)
+            .scalar()
+        )
+        entity.first_seen_at = earliest or now
+    digest = content_hash(manifest)
+    if entity.content_hash != digest:
+        if entity.content_hash is not None or entity.content_updated_at is None:
+            entity.content_updated_at = now
+        entity.content_hash = digest
+    if origin and not entity.origin:
+        entity.origin = origin
+
+
 def upsert_entity(manifest: dict, session: Session) -> Entity:
     """Insert/update an Entity **without** committing (caller controls txn)."""
     uid = f"{manifest['type']}:{manifest['id']}@{manifest['version']}"
@@ -291,6 +334,7 @@ def upsert_entity(manifest: dict, session: Session) -> Entity:
     entity.frameworks       = _coalesce(manifest.get("frameworks"),       getattr(entity, "frameworks", None))
     entity.providers        = _coalesce(manifest.get("providers"),        getattr(entity, "providers", None))
     entity.mcp_registration = _coalesce(manifest.get("mcp_registration"), getattr(entity, "mcp_registration", None))
+    apply_catalog_identity(entity, manifest, session)
     return entity
 
 

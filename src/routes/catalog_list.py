@@ -1,23 +1,50 @@
 # src/routes/catalog_list.py
-from typing import Optional
+"""
+GET /catalog              paged listing (stable order, optional `sort`)
+GET /catalog/recent       newest logical entities by first-seen time
+GET /catalog/sync-status  last successful catalog import
 
-from fastapi import APIRouter, Depends, Query
-from sqlalchemy.orm import Session
+All three answer with `Cache-Control: no-store` so browsers and proxies
+never serve an older listing after an import.
+"""
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import func
+from sqlalchemy.orm import Session
 
 from src.db import get_db
 from src.models import Entity
+from src.services import sync_state
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
+
+_TYPES = ("mcp_server", "tool", "agent")
+_NO_STORE = "no-store"
+
+# `updated_at` and `quality` are what the dashboard already sends.
+_SORTS = {
+    "created_at": lambda: [Entity.created_at.desc()],
+    "first_seen": lambda: [Entity.first_seen_at.desc().nulls_last(), Entity.created_at.desc()],
+    "updated_at": lambda: [func.coalesce(Entity.content_updated_at, Entity.updated_at).desc()],
+    "quality": lambda: [Entity.quality_score.desc(), Entity.created_at.desc()],
+    "name": lambda: [func.lower(Entity.name).asc()],
+}
+
+
+def _iso(value):
+    return value.isoformat() if value is not None else None
 
 
 @router.get("", summary="List catalog entities")
 def list_catalog(
+    response: Response,
     db: Session = Depends(get_db),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     type: Optional[str] = Query(None, description="agent|tool|mcp_server|any"),
     q: Optional[str] = Query(None, description="name contains (ILIKE/LIKE)"),
+    sort: str = Query("created_at", description="|".join(_SORTS)),
 ):
     base = db.query(
         Entity.uid,
@@ -35,6 +62,9 @@ def list_catalog(
         Entity.quality_score,
         Entity.created_at,
         Entity.updated_at,
+        Entity.first_seen_at,
+        Entity.content_updated_at,
+        Entity.entity_key,
     )
 
     if type and type.lower() != "any":
@@ -46,48 +76,120 @@ def list_catalog(
         base = base.filter(func.lower(Entity.name).like(ql))
 
     total = base.order_by(None).count()
-    rows = (
-        base.order_by(Entity.created_at.desc())
-        .limit(limit)
-        .offset(offset)
-        .all()
-    )
+    # Rows imported in one batch share created_at, so the uid tie-breaker is
+    # what keeps offset pages from repeating or skipping rows.
+    order = _SORTS.get(sort, _SORTS["created_at"])() + [Entity.uid.asc()]
+    rows = base.order_by(*order).limit(limit).offset(offset).all()
 
     items = [
         {
-            "id": uid,
-            "type": typ,
-            "name": name,
-            "version": version,
-            "summary": summary,
-            "description": description,
-            "homepage": homepage,
-            "source_url": source_url,
-            "license": lic,
-            "capabilities": capabilities or [],
-            "frameworks": frameworks or [],
-            "providers": providers or [],
-            "quality_score": quality_score or 0.0,
-            "created_at": created_at,
-            "updated_at": updated_at,
+            "id": r.uid,
+            "type": r.type,
+            "name": r.name,
+            "version": r.version,
+            "summary": r.summary,
+            "description": r.description,
+            "homepage": r.homepage,
+            "source_url": r.source_url,
+            "license": r.license,
+            "capabilities": r.capabilities or [],
+            "frameworks": r.frameworks or [],
+            "providers": r.providers or [],
+            "quality_score": r.quality_score or 0.0,
+            "created_at": r.created_at,
+            "updated_at": r.updated_at,
+            "first_seen_at": r.first_seen_at,
+            "content_updated_at": r.content_updated_at,
+            "entity_key": r.entity_key,
         }
-        for (
-            uid,
-            typ,
-            name,
-            version,
-            summary,
-            description,
-            homepage,
-            source_url,
-            lic,
-            capabilities,
-            frameworks,
-            providers,
-            quality_score,
-            created_at,
-            updated_at,
-        ) in rows
+        for r in rows
     ]
 
-    return {"items": items, "total": total, "limit": limit, "offset": offset}
+    response.headers["Cache-Control"] = _NO_STORE
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "sort": sort if sort in _SORTS else "created_at",
+        "last_synced_at": _iso(sync_state.summary(db)["last_synced_at"]),
+    }
+
+
+@router.get("/recent", summary="Recently added entities (one per logical entity)")
+def recent_additions(
+    response: Response,
+    db: Session = Depends(get_db),
+    types: str = Query(",".join(_TYPES), description="CSV of mcp_server,tool,agent"),
+    limit: int = Query(10, ge=1, le=50),
+    origin: str = Query("catalog", pattern="^(catalog|any)$",
+                        description="catalog = imported from a catalog index only"),
+):
+    """Newest first by the first time any version of the entity was imported.
+
+    Versions and transports of one server share an entity_key and appear
+    once, represented by the most recently imported version. Re-imports
+    and content updates do not move an entity up the list.
+    """
+    wanted = [t for t in (x.strip() for x in types.split(",")) if t in _TYPES] or list(_TYPES)
+    query = db.query(Entity).filter(
+        Entity.type.in_(wanted),
+        Entity.first_seen_at.isnot(None),
+        Entity.entity_key.isnot(None),
+    )
+    if origin == "catalog":
+        query = query.filter(Entity.origin == "catalog")
+    query = query.order_by(
+        Entity.first_seen_at.desc(), Entity.entity_key.asc(), Entity.created_at.desc(), Entity.uid.asc()
+    )
+
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    page, offset = 200, 0
+    # Bounded scan: every version of one key shares first_seen_at, so they
+    # are adjacent; 25 pages covers far more versions than any entity has.
+    while len(items) < limit and offset < page * 25:
+        batch = query.limit(page).offset(offset).all()
+        for e in batch:
+            if e.entity_key in seen:
+                continue
+            seen.add(e.entity_key)
+            items.append({
+                "id": e.uid,
+                "entity_key": e.entity_key,
+                "type": e.type,
+                "name": e.name,
+                "version": e.version,
+                "summary": e.summary,
+                "first_seen_at": _iso(e.first_seen_at),
+                "content_updated_at": _iso(e.content_updated_at),
+            })
+            if len(items) == limit:
+                break
+        if len(batch) < page:
+            break
+        offset += page
+
+    status = sync_state.summary(db)
+    response.headers["Cache-Control"] = _NO_STORE
+    return {
+        "items": items,
+        "types": wanted,
+        "limit": limit,
+        "last_synced_at": _iso(status["last_synced_at"]),
+    }
+
+
+@router.get("/sync-status", summary="Last successful catalog import")
+def sync_status(response: Response, db: Session = Depends(get_db)):
+    """`last_synced_at` only advances when an import finishes without errors."""
+    status = sync_state.summary(db)
+    response.headers["Cache-Control"] = _NO_STORE
+    return {
+        "last_synced_at": _iso(status["last_synced_at"]),
+        "last_attempt_at": _iso(status["last_attempt_at"]),
+        "sources": [
+            {k: (_iso(v) if k.endswith("_at") and k != "index_generated_at" else v) for k, v in s.items()}
+            for s in status["sources"]
+        ],
+    }

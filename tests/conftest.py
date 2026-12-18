@@ -134,10 +134,10 @@ def _ensure_scheduler_stopped() -> Generator[None, None, None]:
         from src.app import app  # lazy import to avoid side effects early
         from src.workers.scheduler import stop_scheduler
 
-        # Pass the scheduler instance from app.state, not the app itself.
+        # stop_scheduler takes the app and reads app.state.scheduler.
         scheduler = getattr(app.state, "scheduler", None)
         if scheduler:
-            stop_scheduler(scheduler)
+            stop_scheduler(app)
     except Exception:
         # If imports fail or scheduler wasn't started, ignore.
         pass
