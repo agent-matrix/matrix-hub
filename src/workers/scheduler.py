@@ -145,7 +145,7 @@ def _run_ingest_cycle(app: FastAPI) -> None:
     urls = _current_remotes(app)
     if not urls:
         log.debug("No remotes configured; skipping ingest cycle.")
-    return
+        return
 
     log.info("Ingest cycle starting for %d remote(s).", len(urls))
     ok_count = 0

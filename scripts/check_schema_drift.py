@@ -72,10 +72,16 @@ REQUIRED_ENTITY_COLUMNS: set[str] = {
     "updated_at",
     "gateway_registered_at",
     "mcp_registration",
+    # freshness tracking, migration b7e3d1f04a6c
+    "entity_key",
+    "first_seen_at",
+    "content_hash",
+    "content_updated_at",
+    "origin",
 }
 
 # Tables that must exist for the Hub to function (bare minimum).
-REQUIRED_TABLES: set[str] = {"entity"}
+REQUIRED_TABLES: set[str] = {"entity", "catalog_sync_state"}
 
 
 def _load_env_file(path: str) -> None:
