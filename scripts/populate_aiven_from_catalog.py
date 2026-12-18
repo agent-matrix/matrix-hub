@@ -153,10 +153,51 @@ def to_libpq(u: str) -> str:
     return u
 
 
-def http_get_json(url: str, timeout: int = 30) -> Any:
+def http_get_bytes(url: str, timeout: int = 30) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "matrix-hub-populator/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+        return r.read()
+
+
+def http_get_json(url: str, timeout: int = 30) -> Any:
+    return json.loads(http_get_bytes(url, timeout))
+
+
+def load_catalog_index(url: str, timeout: int = 60, retries: int = 3, fetch=http_get_bytes) -> dict:
+    """Fetch the catalog index, following shards when it is sharded.
+
+    Since the registry outgrew GitHub's 100 MB file limit, index.json may be
+    a header (`"format": "matrixhub-catalog-index/2"`) that lists shard files
+    (`index/<type>-<hex>.json`) with their sha256. The shards are fetched
+    relative to the index URL and verified; a mismatch (the raw CDN briefly
+    serving files from two commits) is retried, then fails the run instead of
+    importing a mix. The old single-file format is returned unchanged.
+    """
+    last = None
+    for attempt in range(1, retries + 1):
+        top = json.loads(fetch(url, timeout))
+        if not isinstance(top.get("shards"), list):
+            return top
+        base = url.rsplit("/", 1)[0] + "/"
+        items: list = []
+        manifests: list = []
+        try:
+            for s in top["shards"]:
+                raw = fetch(urllib.parse.urljoin(base, s["path"]), timeout)
+                if s.get("sha256") and hashlib.sha256(raw).hexdigest() != s["sha256"]:
+                    raise ValueError(f"checksum mismatch for {s['path']}")
+                shard = json.loads(raw)
+                items.extend(shard.get("items") or [])
+                manifests.extend(shard.get("manifests") or [])
+        except ValueError as e:
+            last = e
+            warn(f"{e} (attempt {attempt}/{retries}); retrying")
+            time.sleep(min(60, 20 * attempt))
+            continue
+        idx = {k: v for k, v in top.items() if k not in ("shards", "format")}
+        idx["items"], idx["manifests"] = items, manifests
+        return idx
+    raise RuntimeError(f"catalog index shards stayed inconsistent: {last}")
 
 
 def transform(item: dict, manifest: dict) -> dict | None:
@@ -269,7 +310,7 @@ def main() -> int:
     step("1. Fetch catalog index")
     info(f"GET {INDEX_URL}")
     t0 = time.monotonic()
-    idx = http_get_json(INDEX_URL, timeout=60)
+    idx = load_catalog_index(INDEX_URL, timeout=60)
     items = idx.get("items", [])
     counts = idx.get("counts", {})
     ok(f"index loaded in {time.monotonic() - t0:.1f}s — {counts}")
