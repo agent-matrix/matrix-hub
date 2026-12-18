@@ -116,6 +116,22 @@ class Entity(Base):
     gateway_registered_at = Column(DateTime(timezone=True), nullable=True)
     mcp_registration: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
+    # Freshness tracking (migration b7e3d1f04a6c). `created_at` is per
+    # version row; these describe the logical entity across versions and
+    # transports (see src.utils.entity_identity).
+    entity_key: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True)
+    # First successful import of any version of the logical entity. Copied
+    # to every version row and never changed by re-imports.
+    first_seen_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    # Last time this row's manifest content actually changed.
+    content_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # "catalog" for rows imported from a catalog index; NULL for rows created
+    # through the Hub's own write APIs (installs, ad-hoc registrations).
+    origin: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
 
 class EmbeddingChunk(Base):
     """
@@ -163,6 +179,25 @@ class Remote(Base):
 
     __tablename__ = "remote"
     url: Mapped[str] = mapped_column(String, primary_key=True, nullable=False)
+
+
+class CatalogSyncState(Base):
+    """
+    Outcome of catalog imports, one row per source (an index URL or the
+    populator). `last_success_at` only moves when an import completes with
+    no errors, so a failed or partial run keeps the previous success time.
+    """
+
+    __tablename__ = "catalog_sync_state"
+
+    source: Mapped[str] = mapped_column(String, primary_key=True)
+    last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_status: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # ok | partial | failed
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # generated_at of the catalog index the last successful import read.
+    index_generated_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    stats: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
 
 class MCPEndpoint(Base):

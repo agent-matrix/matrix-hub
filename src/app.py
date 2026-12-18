@@ -163,8 +163,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Start the ingest scheduler (APScheduler-based) — only if enabled
     try:
         if settings.INGEST_SCHED_ENABLED:
-            app.state.scheduler = ingest_scheduler.start_scheduler(app)
-            log.info("Ingest scheduler started (enabled).")
+            # start_scheduler stores the scheduler on app.state itself and
+            # returns None; assigning its result used to discard it.
+            ingest_scheduler.start_scheduler(app)
+            log.info("Ingest scheduler enabled (running=%s).", bool(getattr(app.state, "scheduler", None)))
         else:
             log.info("Ingest scheduler disabled by config (INGEST_SCHED_ENABLED=false).")
     except Exception:
@@ -178,7 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Shutdown
         try:
             if getattr(app.state, "scheduler", None):
-                ingest_scheduler.stop_scheduler(app.state.scheduler)
+                ingest_scheduler.stop_scheduler(app)
                 log.info("Ingest scheduler stopped.")
         except Exception:
             log.exception("Error stopping scheduler.")

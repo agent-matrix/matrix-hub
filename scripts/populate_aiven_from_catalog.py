@@ -26,6 +26,17 @@ Knobs
     DRY_RUN=1                  fetch + transform but do not write to DB
     QUIET=1                    only print summary + errors
 
+Freshness (when migration b7e3d1f04a6c has added the columns)
+---------
+* Items whose uid is not in the database yet are fetched first, so a run
+  that hits the workflow timeout still adds the new entries.
+* first_seen_at is set once per logical entity (all versions/transports)
+  and never changed by re-imports; content_updated_at moves only when the
+  manifest content hash changes.
+* catalog_sync_state records the run. last_success_at advances only for a
+  complete run: no LIMIT, no DRY_RUN, no fetch failures, no failed batch.
+Without the columns the script behaves as before.
+
 Credentials policy
 ------------------
 Never embeds secrets. Reads them from env or .env. Refuses to print the
@@ -33,6 +44,7 @@ password in any URL.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -60,6 +72,44 @@ DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 QUIET = os.environ.get("QUIET", "0") == "1"
 ENV_FILE = os.environ.get("ENV_FILE", ".env")
 URL_VAR = os.environ.get("URL_VAR", "DATABASE_URL_PRIMARY")
+
+
+# Keep equal to src/utils/entity_identity.py (this file is downloaded and run
+# on its own, so it cannot import it; tests compare both).
+_SUFFIX = re.compile(r"(\.(stdio|sse|http|streamable-?http|websocket))?\.[0-9a-f]{10}$")
+_VOLATILE = ("harvest", "_source_synced_at")
+
+
+def entity_key(entity_type: str, entity_id: str) -> str:
+    base = (entity_id or "").strip().lower()
+    if ":" in base:
+        base = base.split(":", 1)[1]
+    base = base.split("@", 1)[0]
+    base = _SUFFIX.sub("", base) or base
+    return f"{(entity_type or '').strip().lower()}:{base}"
+
+
+def content_hash(manifest: dict) -> str:
+    stable = {k: v for k, v in (manifest or {}).items() if k not in _VOLATILE}
+    blob = json.dumps(stable, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def new_first(items: list, existing_uids: set) -> list:
+    """Stable order with items missing from the database first."""
+    return sorted(items, key=lambda it: _uid(it) in existing_uids)
+
+
+def _uid(item: dict) -> str:
+    uid = item.get("id") or ""
+    if "@" not in uid and item.get("version"):
+        uid = f"{uid}@{item['version']}"
+    return uid
+
+
+def run_status(*, errors: int, fetch_failures: int, limited: bool) -> str:
+    """ok only for a complete run; ok is what advances last_success_at."""
+    return "ok" if not (errors or fetch_failures or limited) else "partial"
 
 
 def _color(code, s): return f"\033[{code}m{s}\033[0m" if sys.stderr.isatty() else s
@@ -111,9 +161,9 @@ def http_get_json(url: str, timeout: int = 30) -> Any:
 
 def transform(item: dict, manifest: dict) -> dict | None:
     try:
-        uid = item["id"]
-        if "@" not in uid and item.get("version"):
-            uid = f"{item['id']}@{item['version']}"
+        uid = _uid(item)
+        if not item.get("id"):
+            raise KeyError("id")
         etype = item.get("type") or manifest.get("type") or "mcp_server"
         if etype not in ("agent", "tool", "mcp_server"):
             return None
@@ -162,10 +212,43 @@ def transform(item: dict, manifest: dict) -> dict | None:
             quality_score=0.0,
             release_ts=release_ts,
             mcp_registration=json.dumps(mcp_reg) if mcp_reg else None,
+            entity_key=entity_key(etype, item["id"]),
+            content_hash=content_hash(manifest),
         )
     except Exception as e:
         warn(f"transform failed for {item.get('id')!r}: {e}")
         return None
+
+
+STATE_SQL = """
+INSERT INTO catalog_sync_state
+  (source, last_attempt_at, last_status, last_error, stats, last_success_at, index_generated_at)
+VALUES (%(source)s::varchar, now(), %(status)s::varchar, %(error)s::text, %(stats)s::json,
+        CASE WHEN %(status)s::varchar = 'ok' THEN now() END,
+        CASE WHEN %(status)s::varchar = 'ok' THEN %(generated)s::varchar END)
+ON CONFLICT (source) DO UPDATE SET
+  last_attempt_at    = EXCLUDED.last_attempt_at,
+  last_status        = EXCLUDED.last_status,
+  last_error         = EXCLUDED.last_error,
+  stats              = EXCLUDED.stats,
+  last_success_at    = COALESCE(EXCLUDED.last_success_at, catalog_sync_state.last_success_at),
+  index_generated_at = COALESCE(EXCLUDED.index_generated_at, catalog_sync_state.index_generated_at);
+"""
+
+
+def record_state(conn, status: str, generated, stats: dict) -> None:
+    """Record this run; only status 'ok' moves last_success_at."""
+    error = None if status == "ok" else (
+        f"{stats.get('fetch_failures', 0)} fetch failure(s), {stats.get('errors', 0)} row error(s)"
+        + (f", LIMIT={LIMIT}" if LIMIT > 0 else ""))
+    try:
+        with conn.cursor() as cur:
+            cur.execute(STATE_SQL, dict(source=f"populator:{INDEX_URL}", status=status, error=error,
+                                        stats=json.dumps(stats), generated=generated))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        warn(f"could not record catalog_sync_state: {e}")
 
 
 def main() -> int:
@@ -208,8 +291,24 @@ def main() -> int:
             bad(f"could not connect: {e}")
             return 1
         ok("connected")
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_name = 'entity' AND column_name IN "
+                "('entity_key','first_seen_at','content_hash','content_updated_at','origin')"
+            )
+            fresh = cur.fetchone()[0] == 5
+            cur.execute("SELECT to_regclass('catalog_sync_state') IS NOT NULL")
+            has_state = bool(cur.fetchone()[0])
+            cur.execute("SELECT uid FROM entity")
+            existing_uids = {row[0] for row in cur.fetchall()}
+        conn.commit()
+        selected = new_first(selected, existing_uids)
+        missing = sum(1 for it in selected if _uid(it) not in existing_uids)
+        ok(f"{missing} new item(s) first; freshness columns={'yes' if fresh else 'no'}")
     else:
         conn = None
+        fresh = has_state = False
 
     step(f"3. Fetch manifests + UPSERT (workers={WORKERS})")
     UPSERT_SQL = """
@@ -240,8 +339,38 @@ ON CONFLICT (uid) DO UPDATE SET
   release_ts       = EXCLUDED.release_ts,
   mcp_registration = EXCLUDED.mcp_registration;
 """
+    if fresh:
+        # first_seen_at: earliest of any version of the same logical entity,
+        # set on insert and kept on conflict. content_updated_at: moves only
+        # when the content hash changes (a row without a hash predates
+        # tracking and gets one without a bump).
+        UPSERT_SQL = UPSERT_SQL.replace(
+            "  quality_score, release_ts, mcp_registration\n)",
+            "  quality_score, release_ts, mcp_registration,\n"
+            "  entity_key, first_seen_at, content_hash, content_updated_at, origin\n)",
+        ).replace(
+            "  %(quality_score)s, %(release_ts)s, %(mcp_registration)s::jsonb\n)",
+            "  %(quality_score)s, %(release_ts)s, %(mcp_registration)s::jsonb,\n"
+            "  %(entity_key)s::varchar,\n"
+            "  COALESCE((SELECT MIN(e.first_seen_at) FROM entity e\n"
+            "            WHERE e.entity_key = %(entity_key)s::varchar), now()),\n"
+            "  %(content_hash)s, now(), 'catalog'\n)",
+        ).replace(
+            "  mcp_registration = EXCLUDED.mcp_registration;",
+            "  mcp_registration = EXCLUDED.mcp_registration,\n"
+            "  entity_key       = EXCLUDED.entity_key,\n"
+            "  first_seen_at    = COALESCE(entity.first_seen_at, EXCLUDED.first_seen_at),\n"
+            "  content_updated_at = CASE\n"
+            "    WHEN entity.content_hash IS NOT NULL AND entity.content_hash <> EXCLUDED.content_hash THEN now()\n"
+            "    ELSE COALESCE(entity.content_updated_at, EXCLUDED.content_updated_at) END,\n"
+            "  content_hash     = EXCLUDED.content_hash,\n"
+            "  origin           = COALESCE(entity.origin, 'catalog');",
+        )
+        for marker in ("entity_key, first_seen_at", "SELECT MIN(e.first_seen_at)",
+                       "first_seen_at    = COALESCE(entity.first_seen_at"):
+            assert marker in UPSERT_SQL, "freshness upsert template drifted"
 
-    inserts = updates = skipped = errors = 0
+    inserts = updates = skipped = errors = fetch_failures = 0
     started = time.monotonic()
 
     def fetch_one(it):
@@ -286,6 +415,7 @@ ON CONFLICT (uid) DO UPDATE SET
             done += 1
             if err:
                 skipped += 1
+                fetch_failures += 1
                 if not QUIET and skipped <= 5:
                     warn(f"fetch failed {it.get('id')}: {err}")
             elif manifest is None:
@@ -316,6 +446,12 @@ ON CONFLICT (uid) DO UPDATE SET
             cur.execute("SELECT type, count(*) FROM entity GROUP BY type ORDER BY 2 DESC;")
             for t, n in cur.fetchall():
                 info(f"  {t}: {n}")
+        status = run_status(errors=errors, fetch_failures=fetch_failures, limited=LIMIT > 0)
+        if has_state:
+            record_state(conn, status, idx.get("generated_at"), dict(
+                selected=len(selected), inserts=inserts, updates=updates,
+                skipped=skipped, fetch_failures=fetch_failures, errors=errors))
+            ok(f"catalog_sync_state: {status}")
         conn.close()
 
     step("Summary")
