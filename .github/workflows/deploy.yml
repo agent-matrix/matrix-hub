@@ -511,10 +511,12 @@ jobs:
           cat /tmp/matrixhub-health.json; echo
 
           echo "=== TLS check on :443 ==="
-          if echo | timeout 8 openssl s_client -connect 127.0.0.1:443 -servername api.matrixhub.io \
-               2>/tmp/matrixhub_tls_check.err \
-             | tee /tmp/matrixhub_tls_check.out \
-             | grep -qE '^subject='; then
+          # Capture first, then inspect. Piping into `grep -q` lets grep exit
+          # at the first match; tee then dies of SIGPIPE and, under pipefail,
+          # a successful handshake was reported as a failure (deploy #22).
+          echo | timeout 8 openssl s_client -connect 127.0.0.1:443 -servername api.matrixhub.io \
+               >/tmp/matrixhub_tls_check.out 2>/tmp/matrixhub_tls_check.err || true
+          if grep -qE '^subject=' /tmp/matrixhub_tls_check.out; then
             echo "TLS handshake on :443 OK"
             grep -E '^(subject|issuer)=' /tmp/matrixhub_tls_check.out | sed 's/^/  /'
           else
