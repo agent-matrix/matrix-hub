@@ -27,6 +27,8 @@ htmlcov/
 # Local runtime artifacts
 .env
 *.sqlite
+*.sqlite-shm
+*.sqlite-wal
 *.db
 *.log
 #data

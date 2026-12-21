@@ -43,7 +43,9 @@ RUN python -m venv /app/.venv && \
 # --- Gateway Setup ---
 # Allow pinning a specific ref/tag/branch at build time:
 #   --build-arg GATEWAY_REF=<ref>
-ARG GATEWAY_REF=main
+# v1.0.7 is the last mcp-context-forge release that supports Python 3.11 (this
+# image); main and v1.0.8+ require 3.12 and broke the v0.1.9 release build.
+ARG GATEWAY_REF=v1.0.7
 RUN git clone --depth 1 --branch "${GATEWAY_REF}" https://github.com/IBM/mcp-context-forge.git /app/mcpgateway
 
 # Create Gateway venv and install (+ psycopg so the gateway can target

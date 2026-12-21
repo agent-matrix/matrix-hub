@@ -120,7 +120,7 @@ jobs:
             BUILD_COMMIT=${{ github.sha }}
             BUILD_DATE=${{ env.BUILD_DATE }}
             # Optional: pin gateway repo ref/tag/branch used by the Dockerfile
-            GATEWAY_REF=${{ vars.GATEWAY_REF || 'main' }}
+            GATEWAY_REF=${{ vars.GATEWAY_REF || 'v1.0.7' }}
             # Optional: pass through a private index if you use one
             PIP_INDEX_URL=${{ secrets.PIP_INDEX_URL }}
 
