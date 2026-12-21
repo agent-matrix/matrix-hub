@@ -477,6 +477,19 @@ ON CONFLICT (uid) DO UPDATE SET
 
     step("4. Sanity")
     if not DRY_RUN:
+        # Bulk upserts leave the planner's statistics stale; with a large
+        # import the API's catalog queries then pick slow plans and hit the
+        # Hub's 3 s statement_timeout (HTTP 500 on 2026-12-21).
+        if inserts or updates:
+            try:
+                with conn.cursor() as cur:
+                    t0 = time.monotonic()
+                    cur.execute("ANALYZE entity")
+                conn.commit()
+                ok(f"ANALYZE entity in {time.monotonic() - t0:.1f}s")
+            except Exception as e:  # never fail an import over statistics
+                conn.rollback()
+                warn(f"ANALYZE entity failed: {e}")
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT 'entity='||(SELECT count(*) FROM entity)"

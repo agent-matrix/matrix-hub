@@ -116,6 +116,23 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
+class ErrorResponseMiddleware(BaseHTTPMiddleware):
+    """Turn unhandled exceptions into the JSON 500 *inside* CORSMiddleware.
+
+    Starlette answers an unhandled exception from its outermost
+    ServerErrorMiddleware, i.e. outside CORSMiddleware, so those 500s carried
+    no Access-Control-Allow-Origin header. Browsers then hid the real error
+    behind "TypeError: Failed to fetch" (seen on matrixhub.io when catalog
+    queries hit the database timeout on 2026-12-21).
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        try:
+            return await call_next(request)
+        except Exception as exc:  # noqa: BLE001 - this is the last resort handler
+            return await unhandled_exception_handler(request, exc)
+
+
 # --- Added: helper to run Alembic migrations at startup ---
 def run_migrations() -> None:
     """
@@ -211,6 +228,9 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestIdMiddleware)
     # High-signal request/response logging (method, path, status, duration)
     app.add_middleware(RequestLogMiddleware)
+
+    # Must be added before CORSMiddleware so CORS also wraps error responses.
+    app.add_middleware(ErrorResponseMiddleware)
 
     # Production guard: don't allow wildcard CORS in production
     if is_prod:
