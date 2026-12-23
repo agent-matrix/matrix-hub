@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 from sqlalchemy.orm import Session, load_only
-from sqlalchemy import or_, func
+from sqlalchemy import and_, or_
 
 from src.models import Entity
 
@@ -16,6 +16,18 @@ def _escape_like(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+MAX_TERMS = 6
+
+
+def query_terms(q: str) -> List[str]:
+    """Lower-cased words of the query, de-duplicated, at most MAX_TERMS."""
+    out: List[str] = []
+    for w in (q or "").lower().split():
+        if w not in out:
+            out.append(w)
+    return out[:MAX_TERMS]
+
+
 def search_like(
     db: Session,
     q: str,
@@ -26,13 +38,17 @@ def search_like(
 ):
     """Naive LIKE-based keyword search for dev/SQLite.
 
-    - Matches case-insensitively across name, summary, description.
+    - Every word of the query must appear (case-insensitively) in the name,
+      summary or description; "github mcp" no longer needs that exact phrase.
+    - Uses ILIKE on the plain columns so Postgres can use the pg_trgm GIN
+      indexes on name/summary/description. lower(col) LIKE could not, and
+      walked the whole table when matches were rare (HTTP 500 after the
+      API's 3 s statement timeout).
     - Optionally restricts to READY-only (default) unless include_pending=True.
     - Returns a list of Entity rows ordered by recency.
     - Optimized to load only necessary columns.
     """
-    q = (q or "").strip().lower()
-    qs = f"%{_escape_like(q)}%" if q else None
+    terms = query_terms(q)
 
     base = (
         db.query(Entity)
@@ -59,14 +75,18 @@ def search_like(
             Entity.gateway_error.is_(None),
         )
 
-    if qs is not None:
-        base = base.filter(
-            or_(
-                func.lower(Entity.name).like(qs, escape="\\"),
-                func.lower(Entity.summary).like(qs, escape="\\"),
-                func.lower(Entity.description).like(qs, escape="\\"),
+    if terms:
+        per_term = []
+        for t in terms:
+            pat = f"%{_escape_like(t)}%"
+            per_term.append(
+                or_(
+                    Entity.name.ilike(pat, escape="\\"),
+                    Entity.summary.ilike(pat, escape="\\"),
+                    Entity.description.ilike(pat, escape="\\"),
+                )
             )
-        )
+        base = base.filter(and_(*per_term))
 
     return (
         base.order_by(Entity.created_at.desc())

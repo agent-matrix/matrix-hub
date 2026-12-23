@@ -11,7 +11,7 @@ from src.models import Entity
 
 from .interfaces import Hit
 from .util import compute_recency_score, normalize_minmax
-from .lexical_none import search_like
+from .lexical_none import query_terms, search_like
 
 # Try to load the pg_trgm backend (prod path). Safe if unavailable in dev.
 try:
@@ -175,8 +175,8 @@ def run_keyword(
         offset=0,
     )
 
-    # Compute a crude lexical score based on matches across fields.
-    q_l = (q or "").strip().lower()
+    # Crude lexical score: share of (word, field) pairs that match.
+    terms = query_terms(q)
     sims_raw: List[float] = []
     meta: List[Dict] = []
 
@@ -184,14 +184,8 @@ def run_keyword(
         name = (e.name or "").lower()
         summary = (e.summary or "").lower()
         description = (e.description or "").lower()
-        hits = 0
-        if q_l and q_l in name:
-            hits += 1
-        if q_l and q_l in summary:
-            hits += 1
-        if q_l and q_l in description:
-            hits += 1
-        sims_raw.append(hits / 3.0 if q_l else 0.0)
+        hits = sum(1 for t in terms for field in (name, summary, description) if t in field)
+        sims_raw.append(hits / (3.0 * len(terms)) if terms else 0.0)
         meta.append(
             {
                 "uid": e.uid,
