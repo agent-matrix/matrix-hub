@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 from sqlalchemy.orm import Session, load_only
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 
 from src.models import Entity
 
@@ -17,6 +17,9 @@ def _escape_like(s: str) -> str:
 
 
 MAX_TERMS = 6
+# pg_trgm indexes need at least 3 characters; shorter words match names only,
+# so they never force a scan of every summary and description.
+MIN_INDEXED_TERM = 3
 
 
 def query_terms(q: str) -> List[str]:
@@ -40,6 +43,7 @@ def search_like(
 
     - Every word of the query must appear (case-insensitively) in the name,
       summary or description; "github mcp" no longer needs that exact phrase.
+      Words shorter than 3 characters match the name only.
     - Uses ILIKE on the plain columns so Postgres can use the pg_trgm GIN
       indexes on name/summary/description. lower(col) LIKE could not, and
       walked the whole table when matches were rare (HTTP 500 after the
@@ -79,6 +83,9 @@ def search_like(
         per_term = []
         for t in terms:
             pat = f"%{_escape_like(t)}%"
+            if len(t) < MIN_INDEXED_TERM:
+                per_term.append(Entity.name.ilike(pat, escape="\\"))
+                continue
             per_term.append(
                 or_(
                     Entity.name.ilike(pat, escape="\\"),
@@ -88,8 +95,13 @@ def search_like(
             )
         base = base.filter(and_(*per_term))
 
+    # Order by an expression, not the bare column: with a bare created_at the
+    # planner walks ix_entity_created_at backwards and filters every row when
+    # matches are rare (seconds on 414k rows). The expression makes it use the
+    # trigram indexes first and sort only the matches.
+    newest = func.coalesce(Entity.created_at, Entity.created_at) if terms else Entity.created_at
     return (
-        base.order_by(Entity.created_at.desc())
+        base.order_by(newest.desc(), Entity.uid.asc())
         .limit(int(limit))
         .offset(int(offset))
         .all()

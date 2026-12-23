@@ -88,6 +88,19 @@ def test_postgres_sql_uses_plain_column_ilike(db_session):
     assert sql.count("entity.name ilike") == 2
     assert sql.count("entity.description ilike") == 2
     assert "lower(entity.name)" not in sql
+    # filter through the trigram indexes, then sort (see search_like)
+    assert "order by coalesce(entity.created_at, entity.created_at) desc" in sql
+
+
+def test_short_words_match_names_only(db_session):
+    """pg_trgm cannot index words under 3 characters (QA qa-20261223-011)."""
+    s = db_session
+    _clear(s)
+    _seed_entity(s, uid="a", name="AI notes", summary="notes")
+    _seed_entity(s, uid="b", name="Notes", summary="an AI helper")
+    assert _uids(search_like(s, "ai", include_pending=True)) == ["a"]
+    assert _uids(search_like(s, "ai notes", include_pending=True)) == ["a"]
+    assert _uids(search_like(s, "helper", include_pending=True)) == ["b"]
 
 
 def test_search_endpoint_finds_multi_word_query(client, db_session):
