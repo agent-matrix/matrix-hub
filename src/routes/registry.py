@@ -236,7 +236,7 @@ async def register_mcp_server(
     try:
         db.commit()
         logger.info("registry.mcp.saved", extra={"uid": uid})
-    except Exception as e:
+    except Exception:
         db.rollback()
         logger.exception("registry.mcp.save_failed")
         raise HTTPException(

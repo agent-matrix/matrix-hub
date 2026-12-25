@@ -431,21 +431,75 @@ jobs:
 
           PREVIOUS="${CONTAINER}-previous"
           DEPLOYED=0
+          ORIGINAL_ID=""
+          NEW_ID=""
           roll_back() {
             [ "$DEPLOYED" = 1 ] && return 0
-            docker ps -a --format '{{.Names}}' | grep -qx "$PREVIOUS" || return 0
-            echo "::warning::Deploy failed; starting the previous container again."
-            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-            docker rename "$PREVIOUS" "$CONTAINER"
-            docker start "$CONTAINER"
+            [ -n "$ORIGINAL_ID" ] || return 0
+
+            # Names alone are insufficient: stop may succeed before rename
+            # fails, or an unrelated/stale container may occupy a name.
+            local original_name names canonical_id
+            original_name=$(docker inspect --type container --format '{{.Name}}' "$ORIGINAL_ID") || {
+              echo "::error::Rollback cannot locate original container $ORIGINAL_ID."
+              return 1
+            }
+            names=$(docker ps -a --format '{{.Names}}') || {
+              echo "::error::Rollback cannot list containers."
+              return 1
+            }
+            if grep -qxF "$CONTAINER" <<<"$names"; then
+              canonical_id=$(docker inspect --type container --format '{{.Id}}' "$CONTAINER") || {
+                echo "::error::Rollback cannot verify canonical container identity."
+                return 1
+              }
+              if [ "$canonical_id" != "$ORIGINAL_ID" ]; then
+                if [ -z "$NEW_ID" ] || [ "$canonical_id" != "$NEW_ID" ]; then
+                  echo "::error::Rollback found an unexpected canonical container; manual recovery required."
+                  return 1
+                fi
+                docker rm -f "$NEW_ID" >/dev/null || {
+                  echo "::error::Rollback could not remove the failed replacement."
+                  return 1
+                }
+              fi
+            fi
+            echo "::warning::Deploy failed; restarting original container $ORIGINAL_ID."
+            if [ "$original_name" != "/$CONTAINER" ]; then
+              docker rename "$ORIGINAL_ID" "$CONTAINER" || {
+                echo "::error::Rollback could not restore the original container name."
+                return 1
+              }
+            fi
+            docker start "$ORIGINAL_ID" || {
+              echo "::error::Rollback could not start the original container."
+              return 1
+            }
+          }
+
+          rollback_on_exit() {
+            local original_status=$?
+            if ! roll_back; then
+              # Keep the originating failure; don't hide a rollback failure
+              # when the deploy otherwise exited successfully.
+              [ "$original_status" -ne 0 ] || original_status=1
+            fi
+            exit "$original_status"
           }
 
           echo "=== Stopping canonical and legacy containers ==="
-          if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
-            docker rm -f "$PREVIOUS" >/dev/null 2>&1 || true
-            trap roll_back EXIT
-            docker stop "$CONTAINER" >/dev/null
-            docker rename "$CONTAINER" "$PREVIOUS"
+          # A listing or backup removal error must abort while the old Hub
+          # is still running, rather than rolling back to a stale backup.
+          container_names=$(docker ps -a --format '{{.Names}}')
+          if grep -qxF "$CONTAINER" <<<"$container_names"; then
+            ORIGINAL_ID=$(docker inspect --type container --format '{{.Id}}' "$CONTAINER")
+            [ -n "$ORIGINAL_ID" ] || exit 1
+            if grep -qxF "$PREVIOUS" <<<"$container_names"; then
+              docker rm -f "$PREVIOUS" >/dev/null
+            fi
+            trap rollback_on_exit EXIT
+            docker stop "$ORIGINAL_ID" >/dev/null
+            docker rename "$ORIGINAL_ID" "$PREVIOUS"
           fi
           for name in "${LEGACY_NAMES[@]}"; do
             if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
@@ -531,7 +585,9 @@ jobs:
           chmod +x /home/ubuntu/start-hub-tls.sh /home/ubuntu/start-gateway-4444.sh
 
           echo "=== Starting ${CONTAINER} (memory=${MEM}, cpus=${CPUS}) ==="
-          docker run -d \
+          # Capture the replacement ID before starting it so a failed start
+          # can remove only this verified container during rollback.
+          NEW_ID=$(docker create \
             --name "${CONTAINER}" \
             --restart unless-stopped \
             --no-healthcheck \
@@ -547,7 +603,9 @@ jobs:
             -v /home/ubuntu/supervisord.matrixhub.tls.conf:/etc/supervisor/conf.d/supervisord.conf:ro \
             -v /home/ubuntu/start-hub-tls.sh:/app/start-hub-tls.sh:ro \
             -v /home/ubuntu/start-gateway-4444.sh:/app/start-gateway-4444.sh:ro \
-            "${IMAGE}:${TAG}"
+            "${IMAGE}:${TAG}")
+          [ -n "$NEW_ID" ] || exit 1
+          docker start "$NEW_ID" >/dev/null
 
           echo "=== Waiting for HTTPS /health ==="
           RETRIES=0
