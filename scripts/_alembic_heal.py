@@ -61,6 +61,12 @@ def _gather_migration_revisions(script_dir: str) -> set[str]:
 
 
 def heal(ini_path: str, project_root: str) -> int:
+    # The Hub keeps its revision in its own table (see alembic/env.py); any
+    # other project, i.e. the MCP gateway, uses Alembic's default.
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    is_hub = os.path.realpath(project_root) == os.path.realpath(repo_root)
+    table = "alembic_version_hub" if is_hub else "alembic_version"
+
     if not os.path.isfile(ini_path):
         print(f"[alembic-heal] alembic.ini not found at {ini_path}; skipping.")
         return 0
@@ -145,13 +151,13 @@ def heal(ini_path: str, project_root: str) -> int:
             with engine.connect() as conn:
                 insp = inspect(conn)
                 tables = set(insp.get_table_names())
-                non_alembic = {t for t in tables if t != "alembic_version"}
-                has_av = "alembic_version" in tables
+                non_alembic = {t for t in tables if not t.startswith("alembic_version")}
+                has_av = table in tables
 
                 current_rev: str | None = None
                 if has_av:
                     with suppress(Exception):
-                        row = conn.execute(text("SELECT version_num FROM alembic_version")).fetchone()
+                        row = conn.execute(text("SELECT version_num FROM " + table)).fetchone()
                         if row and row[0]:
                             current_rev = str(row[0])
 
@@ -196,11 +202,16 @@ def heal(ini_path: str, project_root: str) -> int:
             # `make repair-db` manually and re-start. SQLite (dev) keeps
             # the legacy stamp-head behavior because the cost of a wrong
             # stamp on a throwaway dev DB is zero.
+            if engine.dialect.name == "postgresql" and not is_hub:
+                # Shared database: the tables found may all be the Hub's, and
+                # repair_db.py knows only the Hub's schema.
+                print(f"[alembic-heal] {reason}; leaving the gateway's own "
+                      "migrations to handle it.")
+                return 0
             if engine.dialect.name == "postgresql":
                 print(f"[alembic-heal] bogus version on Postgres ({reason}); "
                       "deferring to scripts/repair_db.py for safe schema reconciliation.")
                 import subprocess
-                repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
                 repair = os.path.join(repo_root, "scripts", "repair_db.py")
                 if os.path.isfile(repair):
                     rc = subprocess.run(
@@ -236,12 +247,12 @@ def heal(ini_path: str, project_root: str) -> int:
                 with engine.begin() as conn:
                     if not has_av:
                         conn.execute(text(
-                            "CREATE TABLE alembic_version ("
+                            f"CREATE TABLE {table} ("
                             "version_num VARCHAR(32) NOT NULL, "
-                            "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+                            f"CONSTRAINT {table}_pkc PRIMARY KEY (version_num))"
                         ))
-                    conn.execute(text("DELETE FROM alembic_version"))
-                    conn.execute(text("INSERT INTO alembic_version (version_num) VALUES (:v)"), {"v": head})
+                    conn.execute(text(f"DELETE FROM {table}"))
+                    conn.execute(text(f"INSERT INTO {table} (version_num) VALUES (:v)"), {"v": head})
                 print(f"[alembic-heal] direct write to alembic_version={head} succeeded.")
 
             return 0

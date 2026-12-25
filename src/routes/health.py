@@ -7,7 +7,7 @@ Health endpoints for Matrix Hub.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -17,11 +17,12 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/health")
-def health(check_db: bool = Query(False), db: Session = Depends(get_db)):
+def health(response: Response, check_db: bool = Query(False), db: Session = Depends(get_db)):
     """
     Lightweight liveness/readiness endpoint.
     By default only returns {"status": "ok"}.
     If `check_db=true`, runs a fast DB query and adds {"db": "ok"|"error"}.
+    A failed query answers 503, so monitors and the deploy check notice.
     """
     payload = {"status": "ok"}
     if check_db:
@@ -29,5 +30,6 @@ def health(check_db: bool = Query(False), db: Session = Depends(get_db)):
             db.execute(text("SELECT 1"))
             payload["db"] = "ok"
         except Exception:
-            payload["db"] = "error"
+            payload.update(status="error", db="error")
+            response.status_code = 503
     return payload

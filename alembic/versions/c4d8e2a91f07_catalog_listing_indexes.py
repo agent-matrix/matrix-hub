@@ -35,17 +35,17 @@ def upgrade() -> None:
         trgm = bind.exec_driver_sql(
             "SELECT 1 FROM pg_available_extensions WHERE name = 'pg_trgm'"
         ).scalar() is not None
+        # imported here: tools read the revisions without src on the path
+        from src.utils.pg_indexes import create_index_concurrently
+
         with op.get_context().autocommit_block():
-            op.execute(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_entity_type_created_at "
-                "ON entity (type, created_at DESC)"
-            )
+            create_index_concurrently(
+                op, "ix_entity_type_created_at", "ON entity (type, created_at DESC)")
             if trgm:  # absent on some minimal Postgres builds; the listing index still helps
                 op.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-                op.execute(
-                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_entity_lower_name_trgm "
-                    "ON entity USING gin (lower(name) gin_trgm_ops)"
-                )
+                create_index_concurrently(
+                    op, "ix_entity_lower_name_trgm",
+                    "ON entity USING gin (lower(name) gin_trgm_ops)")
     else:
         op.execute("CREATE INDEX IF NOT EXISTS ix_entity_type_created_at ON entity (type, created_at)")
 

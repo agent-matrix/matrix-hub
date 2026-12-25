@@ -178,6 +178,12 @@ def _ingest_remote(remote: str, db: Session, do_embed: bool) -> RemoteIngestResu
         extra={"remote": remote, "manifests_found": len(manifest_urls)},
     )
 
+    limit = int(settings.INGEST_MAX_MANIFESTS)
+    if limit and len(manifest_urls) > limit:
+        raise ValueError(
+            f"{remote} lists {len(manifest_urls)} manifests, more than INGEST_MAX_MANIFESTS={limit}. "
+            "Import it with scripts/populate_aiven_from_catalog.py.")
+
     # NEW: fetch/parse/validate manifests concurrently (network-bound)
     fetch_errors: List[str] = []
     fetched: List[tuple[str, Dict[str, Any]]] = _prefetch_manifests(manifest_urls, fetch_errors)

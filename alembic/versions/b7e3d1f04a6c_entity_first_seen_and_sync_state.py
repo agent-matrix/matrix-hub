@@ -4,14 +4,15 @@ Adds to `entity`: entity_key, first_seen_at, content_hash,
 content_updated_at, origin (all nullable), plus indexes on entity_key and
 first_seen_at. Creates `catalog_sync_state`.
 
-Backfill for existing rows:
-  * entity_key from type and uid (see src.utils.entity_identity.entity_key);
-  * first_seen_at = earliest created_at among rows with the same key, which
-    is the earliest import of any version that the database recorded;
-  * content_updated_at = created_at (no earlier change is known);
-  * origin = 'catalog' for rows written by scripts/populate_aiven_from_catalog.py
-    (uid without a type prefix) or ingested from an agent-matrix/catalog
-    manifest URL. Other rows (installs, ad-hoc registrations) stay NULL.
+Backfill for existing rows (entity_key from type and uid, first_seen_at from
+the earliest created_at of any version, content_updated_at, origin):
+
+* Postgres: not here. In one transaction it kept entity locked for many
+  minutes on 445k rows and doubled the database. The importer
+  (scripts/populate_aiven_from_catalog.py) fills the rows in small committed
+  batches before it imports; BACKFILL_ONLY=1 runs just that. Until then the
+  columns are NULL and the API treats them as unknown.
+* SQLite (dev): filled here.
 
 Every step is idempotent, like 4b8f2c5d9e1a, because some databases were
 created from SQL files rather than by Alembic.
@@ -49,15 +50,16 @@ def _inspector():
 
 def upgrade() -> None:
     bind = op.get_bind()
+    if _is_postgres():
+        # ADD COLUMN needs a short exclusive lock. Fail (and let the deploy
+        # stop) rather than queue behind a long query and block every reader.
+        op.execute("SET LOCAL lock_timeout = '10s'")
     have = {c["name"] for c in _inspector().get_columns("entity")}
     for name, pg_type, sa_type in _COLUMNS:
         if _is_postgres():
             op.execute(f"ALTER TABLE entity ADD COLUMN IF NOT EXISTS {name} {pg_type}")
         elif name not in have:
             op.add_column("entity", sa.Column(name, sa_type, nullable=True))
-
-    for name in ("entity_key", "first_seen_at"):
-        op.execute(f"CREATE INDEX IF NOT EXISTS ix_entity_{name} ON entity ({name})")
 
     if "catalog_sync_state" not in _inspector().get_table_names():
         op.create_table(
@@ -71,27 +73,27 @@ def upgrade() -> None:
             sa.Column("stats", sa.JSON(), nullable=True),
         )
 
-    # ---- backfill (only rows not yet filled) ----
     if _is_postgres():
-        # Same rules as entity_key(): strip "type:" prefix, "@version",
-        # then an optional ".<transport>" and the 10-hex-digit suffix.
-        op.execute(
-            r"""
-            UPDATE entity SET entity_key = lower(type) || ':' || regexp_replace(
-                split_part(regexp_replace(lower(uid), '^[a-z_]+:', ''), '@', 1),
-                '(\.(stdio|sse|http|streamable-?http|websocket))?\.[0-9a-f]{10}$', '')
-            WHERE entity_key IS NULL
-            """
-        )
-    else:
-        from src.utils.entity_identity import entity_key
+        # imported here: tools read the revisions without src on the path
+        from src.utils.pg_indexes import create_index_concurrently
 
-        rows = bind.execute(sa.text("SELECT uid, type FROM entity WHERE entity_key IS NULL")).fetchall()
-        for uid, etype in rows:
-            bind.execute(
-                sa.text("UPDATE entity SET entity_key = :k WHERE uid = :u"),
-                {"k": entity_key(etype, uid), "u": uid},
-            )
+        with op.get_context().autocommit_block():
+            for name in ("entity_key", "first_seen_at"):
+                create_index_concurrently(op, f"ix_entity_{name}", f"ON entity ({name})")
+        return
+
+    for name in ("entity_key", "first_seen_at"):
+        op.execute(f"CREATE INDEX IF NOT EXISTS ix_entity_{name} ON entity ({name})")
+
+    # ---- SQLite backfill (only rows not yet filled) ----
+    from src.utils.entity_identity import entity_key
+
+    rows = bind.execute(sa.text("SELECT uid, type FROM entity WHERE entity_key IS NULL")).fetchall()
+    for uid, etype in rows:
+        bind.execute(
+            sa.text("UPDATE entity SET entity_key = :k WHERE uid = :u"),
+            {"k": entity_key(etype, uid), "u": uid},
+        )
 
     op.execute(
         """

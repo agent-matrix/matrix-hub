@@ -163,7 +163,7 @@ Key settings (common):
 | `RAG_ENABLED`            | `false`                                      |                                                                          |
 | `EMBED_MODEL`            | Embedder identifier (informational)          | `sentence-transformers/all-MiniLM-L6-v2`                                 |
 
-**Security:** If you set `API_TOKEN`, pass `Authorization: Bearer <token>` on protected endpoints (e.g., manual ingest). Without it, admin endpoints are disabled or open depending on route configuration.
+**Security:** If you set `API_TOKEN`, pass `Authorization: Bearer <token>` on protected endpoints (e.g., manual ingest). Without it, protected endpoints answer 503 except to requests from the server itself; `ALLOW_ANONYMOUS_ADMIN=true` opens them for local development only.
 
 ## API walk‑through
 

@@ -28,6 +28,7 @@ on:
       - "scripts/_alembic_heal.py"
       - "scripts/repair_db.py"
       - "scripts/check_schema_drift.py"
+      - "scripts/populate_aiven_from_catalog.py"
       - ".github/workflows/migrations-ci.yml"
 
 jobs:
@@ -108,5 +109,29 @@ jobs:
             exit 1
           fi
 
-      - name: 6) Search regression tests (HTTP 200 even with no matches)
+      - name: 6) A database whose alembic_version belongs to the MCP gateway
+        run: |
+          # As in production: the Hub schema exists, the gateway owns
+          # alembic_version, and the newest Hub columns are missing.
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ["DATABASE_URL"].replace("+psycopg", "")) as c:
+              c.execute("DROP TABLE alembic_version_hub, catalog_sync_state")
+              c.execute("ALTER TABLE entity DROP COLUMN entity_key")
+              c.execute("CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY)")
+              c.execute("INSERT INTO alembic_version VALUES ('w7x8y9z0a1b2')")
+          PY
+          alembic upgrade head
+          python scripts/check_schema_drift.py --strict
+          # A Hub revision that is ahead of the real schema is repaired too.
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ["DATABASE_URL"].replace("+psycopg", "")) as c:
+              assert c.execute("SELECT version_num FROM alembic_version").fetchone() == ("w7x8y9z0a1b2",)
+              c.execute("ALTER TABLE entity DROP COLUMN origin")
+          PY
+          python scripts/repair_db.py
+          python scripts/check_schema_drift.py --strict
+
+      - name: 7) Search regression tests (HTTP 200 even with no matches)
         run: pytest -q tests/test_search_regressions.py

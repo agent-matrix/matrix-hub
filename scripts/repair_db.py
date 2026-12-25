@@ -24,8 +24,13 @@ What this script does (idempotent, safe to re-run)
    `4b8f2c5d9e1a`).
 4. CREATE INDEX IF NOT EXISTS for the GIN trigram indexes on
    entity.name / entity.summary / entity.description.
-5. Stamp `alembic_version` to head (only if not already at head).
-6. Print a final schema-drift report.
+5. If the schema still lacks something this release needs, or the Hub's
+   version table (`alembic_version_hub`) is not at head, set that table back
+   to the first revision and run `alembic upgrade head`. Every later migration
+   is idempotent, so this adds only what is missing. The revision is never
+   stamped to head by hand, and the MCP gateway's `alembic_version` is not
+   touched.
+6. Check the result with scripts/check_schema_drift.py's list.
 
 Usage
 -----
@@ -40,8 +45,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 from contextlib import suppress
+
+VERSION_TABLE = "alembic_version_hub"  # keep equal to alembic/env.py
+FIRST_REVISION = "3df1dc689abe"
 
 # Map of (column_name -> Postgres DDL fragment) for entity columns the
 # ORM declares. This is intentionally written as raw SQL fragments so
@@ -182,17 +191,20 @@ def main() -> int:
         # 5. alembic head detection (no plan, just informational)
         head = _alembic_head(repo)
         current_av = None
-        if "alembic_version" in tables:
-            with suppress(Exception):
-                row = conn.execute(text("SELECT version_num FROM alembic_version")).fetchone()
-                if row:
-                    current_av = row[0]
+        if VERSION_TABLE in tables:
+            row = conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).fetchone()
+            if row:
+                current_av = row[0]
+        missing = _missing(insp)
+        rerun = bool(missing) or current_av != head
+        if rerun:
+            plan.append((f"alembic upgrade head (missing now: {missing or 'nothing'})", ""))
 
-    if not plan and (current_av == head):
-        print(f"repair_db: nothing to do (alembic_version={current_av!r}, head={head!r}).")
+    if not plan:
+        print(f"repair_db: nothing to do ({VERSION_TABLE}={current_av!r}, head={head!r}).")
         return 0
 
-    print(f"repair_db: alembic_version={current_av!r}, head={head!r}")
+    print(f"repair_db: {VERSION_TABLE}={current_av!r}, head={head!r}")
     print(f"repair_db: planned actions ({len(plan)}):")
     for label, _ in plan:
         print(f"  - {label}")
@@ -205,32 +217,43 @@ def main() -> int:
     # inside a transaction, and we want the whole repair to be atomic.
     with engine.begin() as conn:
         for label, sql in plan:
-            print(f"  applying {label} ...")
-            conn.execute(text(sql))
-
-        if head and current_av != head:
-            print(f"  stamping alembic_version -> {head}")
+            if sql:
+                print(f"  applying {label} ...")
+                conn.execute(text(sql))
+        if rerun:
             conn.execute(text(
-                "CREATE TABLE IF NOT EXISTS alembic_version ("
-                "version_num VARCHAR(32) NOT NULL, "
-                "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+                f"CREATE TABLE IF NOT EXISTS {VERSION_TABLE} (version_num VARCHAR(32) NOT NULL, "
+                f"CONSTRAINT {VERSION_TABLE}_pkc PRIMARY KEY (version_num))"
             ))
-            conn.execute(text("DELETE FROM alembic_version"))
-            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES (:v)"),
-                         {"v": head})
+            conn.execute(text(f"DELETE FROM {VERSION_TABLE}"))
+            conn.execute(text(f"INSERT INTO {VERSION_TABLE} (version_num) VALUES (:v)"),
+                         {"v": FIRST_REVISION})
 
-    # Verify
-    with engine.connect() as conn:
-        insp = inspect(conn)
-        cols_after = {c["name"] for c in insp.get_columns("entity")}
-        missing = [c for c in ENTITY_COLUMNS_DDL if c not in cols_after]
-        if missing:
-            print(f"repair_db: WARNING — columns still missing after repair: {missing}")
+    if rerun:
+        print("  running alembic upgrade head ...")
+        rc = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=repo,
+                            env={**os.environ, "DATABASE_URL": url}, check=False).returncode
+        if rc:
+            print(f"repair_db: ERROR: alembic upgrade head exited {rc}", file=sys.stderr)
             return 1
-        with suppress(Exception):
-            av = conn.execute(text("SELECT version_num FROM alembic_version")).fetchone()
-            print(f"repair_db: done. alembic_version={av[0] if av else None!r}")
+
+    with engine.connect() as conn:
+        missing = _missing(inspect(conn))
+    if missing:
+        print(f"repair_db: ERROR: still missing after repair: {missing}", file=sys.stderr)
+        return 1
+    print("repair_db: done.")
     return 0
+
+
+def _missing(insp) -> list[str]:
+    """What the start-up check would report as missing."""
+    from check_schema_drift import REQUIRED_ENTITY_COLUMNS, REQUIRED_TABLES
+
+    tables = set(insp.get_table_names())
+    columns = {c["name"] for c in insp.get_columns("entity")}
+    return sorted(REQUIRED_TABLES - tables) + sorted(
+        f"entity.{c}" for c in REQUIRED_ENTITY_COLUMNS - columns)
 
 
 def _alembic_head(repo: str) -> str | None:

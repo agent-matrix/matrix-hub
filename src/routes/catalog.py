@@ -172,7 +172,8 @@ def search_catalog(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={
                 "error": "SearchFailed",
-                "reason": exc.__class__.__name__ + ": " + str(exc),
+                # The class only: a SQLAlchemy message holds the full SQL.
+                "reason": exc.__class__.__name__,
             },
         ) from exc
 
@@ -374,7 +375,7 @@ def install_entity_route(
         # Unexpected error: translate to 500
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error": "InternalServerError", "reason": str(exc)},
+            detail={"error": "InternalServerError", "reason": exc.__class__.__name__},
         ) from exc
 
     logging.getLogger("route.install").debug(

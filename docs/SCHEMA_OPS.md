@@ -94,10 +94,31 @@ Symptom in heal logs:
 This means a previously deployed branch ran a migration whose file has
 since been removed from `alembic/versions/`. Recovery:
 
-1. Run `make repair-db` — it stamps head and adds any missing schema bits.
+1. Run `make repair-db`: it adds what is missing by running the migrations
+   again (they are idempotent). It never stamps `head` by hand.
 2. Open a PR that adds a CI gate to `.github/workflows/ci.yml` to
    validate every revision in `alembic_version` of the deployed
    environment exists in the merge target's `versions/`. (Future TODO.)
+
+## The Hub's own version table
+
+The Hub records its revision in `alembic_version_hub`. The MCP gateway uses the
+same database and keeps Alembic's default table, `alembic_version`: never change
+that one for the Hub. A database without `alembic_version_hub` is adopted on the
+first `alembic upgrade head` (see `alembic/env.py`).
+
+## First-seen data of existing rows
+
+Migration `b7e3d1f04a6c` only adds columns. The next catalog import fills them
+for existing rows, 5,000 at a time. To do only that (check the free disk space
+first; 414k rows added about a quarter to the database size):
+
+```bash
+BACKFILL_ONLY=1 AIVEN_URL=... python scripts/populate_aiven_from_catalog.py
+```
+
+It stops when the database has grown by `BACKFILL_MAX_GROWTH_MB` (250) and
+continues from there when run again.
 
 ## Database role separation (target state)
 
