@@ -73,6 +73,8 @@ COPY --from=builder /app /app
 # Copy operational scripts the entrypoint relies on (selector, diagnosis, test_db).
 # These live alongside the source and are NOT secrets.
 COPY scripts/ /app/scripts/
+# JSON Schemas that POST /registry/mcp and the ingester validate against
+COPY schemas/ /app/schemas/
 RUN chmod +x /app/scripts/*.sh || true
 
 # Supervisor config (starts hub + gateway)

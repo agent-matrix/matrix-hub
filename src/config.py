@@ -81,6 +81,8 @@ class Settings(BaseSettings):
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
     API_TOKEN: Optional[str] = None
+    # Without API_TOKEN, protected routes accept only this machine unless this is set.
+    ALLOW_ANONYMOUS_ADMIN: bool = False
     REQUIRE_API_TOKEN_IN_PROD: bool = Field(
         default=True,
         validation_alias=AliasChoices("REQUIRE_API_TOKEN_IN_PROD", "require_api_token_in_prod"),
@@ -165,8 +167,10 @@ class Settings(BaseSettings):
     )
     CACHE_TTL_SECONDS: int = 4 * 60 * 60  # 4 hours
 
+    # "Pending" is every entry not registered in the MCP gateway, which the
+    # database importer never does: with False, public search finds nothing.
     SEARCH_INCLUDE_PENDING_DEFAULT: bool = Field(
-        default=False,
+        default=True,
         validation_alias=AliasChoices(
             "SEARCH_INCLUDE_PENDING_DEFAULT",
             "search_include_pending_default",
@@ -221,6 +225,10 @@ class Settings(BaseSettings):
     )
 
     INGEST_SCHED_ENABLED: bool = False  # API-safe default (scheduler off by default)
+    # Ingestion keeps every manifest of a remote in memory, in the web process.
+    # The public catalog (480k) is imported straight into the database instead,
+    # by scripts/populate_aiven_from_catalog.py. 0 = no limit.
+    INGEST_MAX_MANIFESTS: int = 5000
 
     DERIVE_TOOLS_FROM_MCP: bool = Field(
         default=False,

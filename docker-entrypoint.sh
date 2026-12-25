@@ -82,6 +82,15 @@ if [ -f /app/mcpgateway/mcp.db ]; then
   rm -f /app/mcpgateway/mcp.db || true
 fi
 
+# 5a. Bring the schema up to date before checking it. The migrations are
+#     idempotent and quick, and the gate below refuses a schema that lacks
+#     columns of this release, so it must not run first.
+if [ -x /app/.venv/bin/alembic ] && [ -f /app/alembic.ini ]; then
+  echo "ℹ️ Applying database migrations..."
+  (cd /app && /app/.venv/bin/alembic upgrade head) \
+    || echo "::warning::alembic upgrade head failed; the schema check decides whether to start."
+fi
+
 # 5b. Schema drift gate. After resolving DATABASE_URL, verify that the
 #     live DB has every column the ORM declares. This catches the exact
 #     class of failure that produced the 2026-05-10 502 incident

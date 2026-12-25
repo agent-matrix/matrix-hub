@@ -50,6 +50,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -72,6 +73,19 @@ DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 QUIET = os.environ.get("QUIET", "0") == "1"
 ENV_FILE = os.environ.get("ENV_FILE", ".env")
 URL_VAR = os.environ.get("URL_VAR", "DATABASE_URL_PRIMARY")
+# Name recorded in catalog_sync_state, when the index is read from a clone.
+SOURCE = os.environ.get("CATALOG_SOURCE") or INDEX_URL
+# Fill the freshness columns of older rows and stop, without importing.
+BACKFILL_ONLY = os.environ.get("BACKFILL_ONLY", "0") == "1"
+# The backfill stops when the database has grown by more than this (Aiven makes
+# the service read-only when its disk is nearly full). A later run continues.
+BACKFILL_MAX_GROWTH_MB = int(os.environ.get("BACKFILL_MAX_GROWTH_MB", "250") or "250")
+# More failed manifest downloads than this share makes the run fail.
+MAX_FETCH_FAILURE_RATIO = 0.01
+BATCH = 200
+CHUNK = 2000            # downloads queued at a time
+RECONNECTS = 4
+RECONNECT_WAIT_S = 5.0  # doubles on every attempt
 
 
 # Keep equal to src/utils/entity_identity.py (this file is downloaded and run
@@ -153,10 +167,19 @@ def to_libpq(u: str) -> str:
     return u
 
 
-def http_get_bytes(url: str, timeout: int = 30) -> bytes:
+def http_get_bytes(url: str, timeout: int = 30, attempts: int = 5) -> bytes:
+    """GET with back-off on 429 and 5xx, which GitHub answers to large imports."""
     req = urllib.request.Request(url, headers={"User-Agent": "matrix-hub-populator/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if attempt == attempts or not (e.code == 429 or e.code >= 500):
+                raise
+            after = (e.headers or {}).get("Retry-After") or ""
+            time.sleep(min(60, int(after) if after.isdigit() else 2 ** attempt))
+    raise AssertionError("unreachable")
 
 
 def http_get_json(url: str, timeout: int = 30) -> Any:
@@ -284,12 +307,145 @@ def record_state(conn, status: str, generated, stats: dict) -> None:
         + (f", LIMIT={LIMIT}" if LIMIT > 0 else ""))
     try:
         with conn.cursor() as cur:
-            cur.execute(STATE_SQL, dict(source=f"populator:{INDEX_URL}", status=status, error=error,
+            cur.execute(STATE_SQL, dict(source=f"populator:{SOURCE}", status=status, error=error,
                                         stats=json.dumps(stats), generated=generated))
         conn.commit()
     except Exception as e:
         conn.rollback()
         warn(f"could not record catalog_sync_state: {e}")
+
+
+class Database:
+    """The import connection, reopened when the server drops it."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.conn = None
+
+    def connect(self):
+        import psycopg
+
+        self.close()
+        self.conn = psycopg.connect(self.url, connect_timeout=15)
+        return self.conn
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def run(self, work):
+        """work(conn), again on a new connection if this one was lost.
+
+        `work` must be safe to repeat; every caller commits as its last step.
+        """
+        import psycopg
+
+        for attempt in range(RECONNECTS + 1):
+            try:
+                return work(self.conn or self.connect())
+            except psycopg.OperationalError as e:
+                self.close()
+                if attempt == RECONNECTS:
+                    raise
+                wait = RECONNECT_WAIT_S * 2 ** attempt
+                warn(f"database connection lost ({str(e).strip()[:120]}); retrying in {wait:.0f}s")
+                time.sleep(wait)
+
+
+# Same rules as entity_key(): strip a "type:" prefix and "@version", then an
+# optional ".<transport>" and the 10-hex-digit suffix.
+KEY_SQL = r"""lower(type) || ':' || regexp_replace(
+    split_part(regexp_replace(lower(uid), '^[a-z_]+:', ''), '@', 1),
+    '(\.(stdio|sse|http|streamable-?http|websocket))?\.[0-9a-f]{10}$', '')"""
+
+
+def backfill_freshness(db: Database, batch: int = 5000, vacuum_every: int = 5) -> tuple[int, bool]:
+    """Fill entity_key, first_seen_at, content_updated_at and origin of rows
+    that predate those columns. Returns (rows filled, finished).
+
+    Each batch is one UPDATE and one commit, so readers are never blocked and
+    an interrupted run continues where it stopped. VACUUM between batches lets
+    the next ones reuse the space of the old row versions.
+    """
+    def prepare(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT EXISTS (SELECT 1 FROM entity WHERE entity_key IS NULL)")
+            todo = cur.fetchone()[0]
+            if todo:
+                # The earliest import of any version, computed once.
+                cur.execute("DROP TABLE IF EXISTS pg_temp.first_seen")
+                cur.execute(f"""CREATE TEMP TABLE first_seen AS
+                    SELECT key, min(seen) AS seen FROM (
+                      SELECT {KEY_SQL} AS key, COALESCE(first_seen_at, created_at) AS seen FROM entity) e
+                    GROUP BY key""")
+                cur.execute("ALTER TABLE first_seen ADD PRIMARY KEY (key)")
+            cur.execute("SELECT pg_database_size(current_database())")
+            size = cur.fetchone()[0]
+        conn.commit()
+        return todo, size
+
+    todo, start_size = db.run(prepare)
+    if not todo:
+        return 0, True
+    info("filling first-seen data of rows imported before it was tracked")
+    state = {"last": "", "conn": db.conn}
+
+    def one_batch(conn):
+        if conn is not state["conn"]:  # reconnected: the temporary table is gone
+            prepare(conn)
+            state["conn"] = conn
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                WITH part AS (
+                  SELECT uid, {KEY_SQL} AS key FROM entity
+                  WHERE uid > %s AND entity_key IS NULL ORDER BY uid LIMIT %s),
+                filled AS (
+                  UPDATE entity e SET entity_key = part.key,
+                    first_seen_at = COALESCE(e.first_seen_at, f.seen, e.created_at),
+                    content_updated_at = COALESCE(e.content_updated_at, e.created_at),
+                    origin = COALESCE(e.origin, CASE WHEN e.uid NOT LIKE '%%:%%' OR e.source_url LIKE
+                      '%%raw.githubusercontent.com/agent-matrix/catalog/%%' THEN 'catalog' END)
+                  FROM part LEFT JOIN first_seen f ON f.key = part.key
+                  WHERE e.uid = part.uid RETURNING e.uid)
+                SELECT count(*), max(uid) FROM filled""", (state["last"], batch))
+            n, last = cur.fetchone()
+        conn.commit()
+        return n, last
+
+    def vacuum(conn):
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute("VACUUM entity")
+                cur.execute("SELECT pg_database_size(current_database())")
+                return cur.fetchone()[0]
+        finally:
+            if not conn.closed:
+                conn.autocommit = False
+
+    total = batches = 0
+    while True:
+        n, last = db.run(one_batch)
+        if not n:
+            break
+        total += n
+        batches += 1
+        state["last"] = last
+        if batches % vacuum_every == 0:
+            size = db.run(vacuum)
+            grown = (size - start_size) / 1e6
+            info(f"  first-seen data: {total} rows, database {size / 1e6:.0f} MB ({grown:+.0f} MB)")
+            if grown > BACKFILL_MAX_GROWTH_MB:
+                bad(f"stopped: the database grew by {grown:.0f} MB "
+                    f"(BACKFILL_MAX_GROWTH_MB={BACKFILL_MAX_GROWTH_MB}). Run again to continue.")
+                return total, False
+    db.run(vacuum)
+    ok(f"first-seen data filled for {total} rows")
+    return total, True
 
 
 def main() -> int:
@@ -302,6 +458,9 @@ def main() -> int:
 
     if DRY_RUN:
         info("DRY_RUN=1 — no DB writes will be performed")
+        if BACKFILL_ONLY:
+            bad("BACKFILL_ONLY and DRY_RUN cannot be combined")
+            return 1
 
     raw_url = resolve_url()
     libpq_url = to_libpq(raw_url)
@@ -324,31 +483,42 @@ def main() -> int:
         return 0
 
     step("2. Open DB")
+    db = Database(libpq_url)
     if not DRY_RUN:
+        def look(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM information_schema.columns "
+                    "WHERE table_name = 'entity' AND column_name IN "
+                    "('entity_key','first_seen_at','content_hash','content_updated_at','origin')"
+                )
+                fresh = cur.fetchone()[0] == 5
+                cur.execute("SELECT to_regclass('catalog_sync_state') IS NOT NULL")
+                has_state = bool(cur.fetchone()[0])
+                cur.execute("SELECT uid FROM entity")
+                uids = {row[0] for row in cur.fetchall()}
+            conn.commit()
+            return fresh, has_state, uids
+
         try:
-            conn = psycopg.connect(libpq_url, connect_timeout=15)
-            conn.autocommit = False
-        except Exception as e:
+            fresh, has_state, existing_uids = db.run(look)
+        except psycopg.OperationalError as e:
             bad(f"could not connect: {e}")
             return 1
         ok("connected")
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT count(*) FROM information_schema.columns "
-                "WHERE table_name = 'entity' AND column_name IN "
-                "('entity_key','first_seen_at','content_hash','content_updated_at','origin')"
-            )
-            fresh = cur.fetchone()[0] == 5
-            cur.execute("SELECT to_regclass('catalog_sync_state') IS NOT NULL")
-            has_state = bool(cur.fetchone()[0])
-            cur.execute("SELECT uid FROM entity")
-            existing_uids = {row[0] for row in cur.fetchall()}
-        conn.commit()
+        if fresh:
+            # Before the import: a new version of an old entry takes its
+            # first-seen time from the rows filled here.
+            _, finished = backfill_freshness(db)
+            if BACKFILL_ONLY or not finished:
+                return 0 if finished else 1
+        elif BACKFILL_ONLY:
+            bad("the freshness columns do not exist yet; deploy the Hub first")
+            return 1
         selected = new_first(selected, existing_uids)
         missing = sum(1 for it in selected if _uid(it) not in existing_uids)
         ok(f"{missing} new item(s) first; freshness columns={'yes' if fresh else 'no'}")
     else:
-        conn = None
         fresh = has_state = False
 
     step(f"3. Fetch manifests + UPSERT (workers={WORKERS})")
@@ -405,13 +575,21 @@ ON CONFLICT (uid) DO UPDATE SET
             "    WHEN entity.content_hash IS NOT NULL AND entity.content_hash <> EXCLUDED.content_hash THEN now()\n"
             "    ELSE COALESCE(entity.content_updated_at, EXCLUDED.content_updated_at) END,\n"
             "  content_hash     = EXCLUDED.content_hash,\n"
-            "  origin           = COALESCE(entity.origin, 'catalog');",
+            "  origin           = COALESCE(entity.origin, 'catalog')\n"
+            # An unchanged entry is not written again: rewriting every row on
+            # every import doubled the table until the disk filled up.
+            "WHERE entity.first_seen_at IS NULL OR entity.entity_key IS NULL OR\n"
+            "  (entity.content_hash, entity.type, entity.name, entity.version, entity.summary,\n"
+            "   entity.description, entity.license, entity.homepage, entity.source_url)\n"
+            "  IS DISTINCT FROM\n"
+            "  (EXCLUDED.content_hash, EXCLUDED.type, EXCLUDED.name, EXCLUDED.version, EXCLUDED.summary,\n"
+            "   EXCLUDED.description, EXCLUDED.license, EXCLUDED.homepage, EXCLUDED.source_url);",
         )
         for marker in ("entity_key, first_seen_at", "SELECT MIN(e.first_seen_at)",
-                       "first_seen_at    = COALESCE(entity.first_seen_at"):
+                       "first_seen_at    = COALESCE(entity.first_seen_at", "IS DISTINCT FROM"):
             assert marker in UPSERT_SQL, "freshness upsert template drifted"
 
-    inserts = updates = skipped = errors = fetch_failures = 0
+    inserts = updates = unchanged = skipped = errors = fetch_failures = 0
     started = time.monotonic()
 
     def fetch_one(it):
@@ -424,34 +602,49 @@ ON CONFLICT (uid) DO UPDATE SET
         except Exception as e:
             return it, None, f"{type(e).__name__}: {e}"
 
-    BATCH = 200
     pending: list[dict] = []
 
+    def write(conn):
+        """One committed batch: (inserted, updated)."""
+        with conn.cursor() as cur:
+            uids = [row["uid"] for row in pending]
+            cur.execute("SELECT uid FROM entity WHERE uid = ANY(%s);", (uids,))
+            existing = {row[0] for row in cur.fetchall()}
+            cur.executemany(UPSERT_SQL, pending)
+            written = cur.rowcount
+        conn.commit()
+        new = len(set(uids) - existing)
+        return new, max(0, written - new)
+
     def flush():
-        nonlocal inserts, updates, errors
+        nonlocal inserts, updates, unchanged, errors
         if not pending or DRY_RUN:
             pending.clear()
             return
         try:
-            with conn.cursor() as cur:
-                uids = [r["uid"] for r in pending]
-                cur.execute("SELECT uid FROM entity WHERE uid = ANY(%s);", (uids,))
-                existing = {row[0] for row in cur.fetchall()}
-                cur.executemany(UPSERT_SQL, pending)
-            conn.commit()
-            inserts += sum(1 for r in pending if r["uid"] not in existing)
-            updates += sum(1 for r in pending if r["uid"] in existing)
+            new, changed = db.run(write)
+            inserts += new
+            updates += changed
+            unchanged += len(pending) - new - changed
+        except (psycopg.OperationalError, psycopg.errors.ReadOnlySqlTransaction):
+            raise  # nothing more can be written; see the handler below
         except Exception as e:
-            conn.rollback()
+            db.conn.rollback()
             errors += len(pending)
             bad(f"batch UPSERT failed ({len(pending)} rows): {e}")
         finally:
             pending.clear()
 
+    def results(pool):
+        # Queue the downloads in chunks: with all of them queued, a run that
+        # lost the database kept downloading for another 90 minutes.
+        for i in range(0, len(selected), CHUNK):
+            yield from as_completed([pool.submit(fetch_one, it) for it in selected[i:i + CHUNK]])
+
+    fatal = None
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = [pool.submit(fetch_one, it) for it in selected]
         done = 0
-        for fut in as_completed(futures):
+        for fut in results(pool):
             it, manifest, err = fut.result()
             done += 1
             if err:
@@ -468,15 +661,31 @@ ON CONFLICT (uid) DO UPDATE SET
                 else:
                     pending.append(row)
                     if len(pending) >= BATCH:
-                        flush()
+                        try:
+                            flush()
+                        except (psycopg.OperationalError, psycopg.errors.ReadOnlySqlTransaction) as e:
+                            fatal = e
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            break
             if done % 500 == 0:
                 rate = done / (time.monotonic() - started)
-                info(f"  progress: {done}/{len(selected)}  rate={rate:.0f}/s  inserts={inserts}  updates={updates}  skipped={skipped}  errors={errors}")
+                info(f"  progress: {done}/{len(selected)}  rate={rate:.0f}/s  inserts={inserts}  updates={updates}  unchanged={unchanged}  skipped={skipped}  errors={errors}")
 
-    flush()
+    if fatal is None:
+        try:
+            flush()
+        except (psycopg.OperationalError, psycopg.errors.ReadOnlySqlTransaction) as e:
+            fatal = e
+    if fatal is not None:
+        bad(f"stopped: the database no longer accepts writes: {fatal}")
+        bad(f"written before that: inserts={inserts} updates={updates}. Run again to continue.")
+        db.close()
+        return 1
+    too_many_failures = fetch_failures > MAX_FETCH_FAILURE_RATIO * len(selected)
 
     step("4. Sanity")
     if not DRY_RUN:
+        conn = db.conn or db.connect()
         # Bulk upserts leave the planner's statistics stale; with a large
         # import the API's catalog queries then pick slow plans and hit the
         # Hub's 3 s statement_timeout (HTTP 500 on 2026-12-21).
@@ -503,7 +712,7 @@ ON CONFLICT (uid) DO UPDATE SET
         status = run_status(errors=errors, fetch_failures=fetch_failures, limited=LIMIT > 0)
         if has_state:
             record_state(conn, status, idx.get("generated_at"), dict(
-                selected=len(selected), inserts=inserts, updates=updates,
+                selected=len(selected), inserts=inserts, updates=updates, unchanged=unchanged,
                 skipped=skipped, fetch_failures=fetch_failures, errors=errors))
             ok(f"catalog_sync_state: {status}")
         conn.close()
@@ -514,12 +723,15 @@ ON CONFLICT (uid) DO UPDATE SET
         f"  selected = {len(selected)}\n"
         f"  inserts  = {inserts}\n"
         f"  updates  = {updates}\n"
+        f"  unchanged= {unchanged}\n"
         f"  skipped  = {skipped}\n"
         f"  errors   = {errors}\n"
         f"  duration = {duration:.1f}s",
         file=sys.stderr,
     )
-    return 0 if errors == 0 else 1
+    if too_many_failures:
+        bad(f"{fetch_failures} of {len(selected)} manifests could not be read; the import is incomplete")
+    return 1 if errors or too_many_failures else 0
 
 
 if __name__ == "__main__":

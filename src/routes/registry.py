@@ -25,6 +25,7 @@ from ..models import Entity, MCPEndpoint
 from .. import schemas
 from ..services import validate
 from ..services.search import blobstore
+from ..utils.security import require_api_token
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,11 @@ def _normalize_url(url: str, transport: str) -> str:
     return url
 
 
-@router.post("/mcp", response_model=schemas.RegisterMCPResponse)
+@router.post(
+    "/mcp",
+    response_model=schemas.RegisterMCPResponse,
+    dependencies=[Depends(require_api_token)],
+)
 async def register_mcp_server(
     request: schemas.RegisterMCPRequest,
     db: Session = Depends(get_db),
@@ -233,10 +238,10 @@ async def register_mcp_server(
         logger.info("registry.mcp.saved", extra={"uid": uid})
     except Exception as e:
         db.rollback()
-        logger.error("registry.mcp.save_failed", extra={"error": str(e)})
+        logger.exception("registry.mcp.save_failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to save entity: {str(e)}"
+            detail="Failed to save entity"
         )
 
     return schemas.RegisterMCPResponse(

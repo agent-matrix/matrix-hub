@@ -11,7 +11,7 @@ from src.models import Entity
 
 from .interfaces import Hit
 from .util import compute_recency_score, normalize_minmax
-from .lexical_none import search_like
+from .lexical_none import query_terms, search_like
 
 # Try to load the pg_trgm backend (prod path). Safe if unavailable in dev.
 try:
@@ -63,8 +63,10 @@ def _fallback_uid_or_slug_hit(
     Fallback for exact UID or slug-in-UID queries when the primary lexical
     backend returns no hits.
 
-    - If q looks like a full UID (contains ':' and '@'), try exact case-insensitive uid match.
-    - Else, try to find q as the slug segment inside uid via '%:slug@%'.
+    - If q contains '@', try it as an exact uid.
+    - Else, try it as the slug of each type, through the indexed entity_key.
+    Both use an index: a LIKE over lower(uid) scanned the whole table for every
+    search without results.
     Returns at most one Hit with score=1.0.
     """
     qn = (q or "").strip()
@@ -74,10 +76,10 @@ def _fallback_uid_or_slug_hit(
     ql = qn.lower()
     qb = db.query(Entity)
 
-    if ":" in ql and "@" in ql:
-        qb = qb.filter(func.lower(Entity.uid) == ql)
+    if "@" in ql:
+        qb = qb.filter(Entity.uid.in_([qn, ql]))
     else:
-        qb = qb.filter(func.lower(Entity.uid).like(f"%:{ql}@%"))
+        qb = qb.filter(Entity.entity_key.in_([f"{t}:{ql}" for t in ("mcp_server", "tool", "agent")]))
 
     if types:
         qb = qb.filter(Entity.type.in_(types))
@@ -175,8 +177,8 @@ def run_keyword(
         offset=0,
     )
 
-    # Compute a crude lexical score based on matches across fields.
-    q_l = (q or "").strip().lower()
+    # Crude lexical score: share of (word, field) pairs that match.
+    terms = query_terms(q)
     sims_raw: List[float] = []
     meta: List[Dict] = []
 
@@ -184,14 +186,8 @@ def run_keyword(
         name = (e.name or "").lower()
         summary = (e.summary or "").lower()
         description = (e.description or "").lower()
-        hits = 0
-        if q_l and q_l in name:
-            hits += 1
-        if q_l and q_l in summary:
-            hits += 1
-        if q_l and q_l in description:
-            hits += 1
-        sims_raw.append(hits / 3.0 if q_l else 0.0)
+        hits = sum(1 for t in terms for field in (name, summary, description) if t in field)
+        sims_raw.append(hits / (3.0 * len(terms)) if terms else 0.0)
         meta.append(
             {
                 "uid": e.uid,

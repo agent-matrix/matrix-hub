@@ -1,6 +1,7 @@
 # src/routes/catalog_list.py
 """
-GET /catalog              paged listing (stable order, optional `sort`)
+GET /catalog              paged listing (stable order, optional `sort`;
+                          `count=false` skips the exact total)
 GET /catalog/recent       newest logical entities by first-seen time
 GET /catalog/sync-status  last successful catalog import
 
@@ -22,12 +23,14 @@ router = APIRouter(prefix="/catalog", tags=["catalog"])
 _TYPES = ("mcp_server", "tool", "agent")
 _NO_STORE = "no-store"
 
-# `updated_at` and `quality` are what the dashboard already sends.
+# `updated_at` and `quality` are what the dashboard already sends. Both use the
+# indexed newest-first order: every imported entry has quality 0, and sorting
+# 400k rows without an index exceeds the 3 s statement timeout.
 _SORTS = {
     "created_at": lambda: [Entity.created_at.desc()],
     "first_seen": lambda: [Entity.first_seen_at.desc().nulls_last(), Entity.created_at.desc()],
-    "updated_at": lambda: [func.coalesce(Entity.content_updated_at, Entity.updated_at).desc()],
-    "quality": lambda: [Entity.quality_score.desc(), Entity.created_at.desc()],
+    "updated_at": lambda: [Entity.created_at.desc()],
+    "quality": lambda: [Entity.created_at.desc()],
     "name": lambda: [func.lower(Entity.name).asc()],
 }
 
@@ -45,6 +48,11 @@ def list_catalog(
     type: Optional[str] = Query(None, description="agent|tool|mcp_server|any"),
     q: Optional[str] = Query(None, description="name contains (ILIKE/LIKE)"),
     sort: str = Query("created_at", description="|".join(_SORTS)),
+    count: bool = Query(
+        True,
+        description="Exact `total` (default). count=false skips the COUNT and "
+        "answers with total=null and has_more, from one extra row.",
+    ),
 ):
     base = db.query(
         Entity.uid,
@@ -75,11 +83,21 @@ def list_catalog(
         ql = f"%{q.lower().strip()}%"
         base = base.filter(func.lower(Entity.name).like(ql))
 
-    total = base.order_by(None).count()
     # Rows imported in one batch share created_at, so the uid tie-breaker is
     # what keeps offset pages from repeating or skipping rows.
     order = _SORTS.get(sort, _SORTS["created_at"])() + [Entity.uid.asc()]
-    rows = base.order_by(*order).limit(limit).offset(offset).all()
+    if count:
+        total: Optional[int] = base.order_by(None).count()
+        rows = base.order_by(*order).limit(limit).offset(offset).all()
+        has_more = offset + len(rows) < total
+    else:
+        # An exact COUNT over a few hundred thousand rows can take seconds
+        # right after a large import; a page that only needs "is there a
+        # next page" fetches one extra row instead.
+        total = None
+        rows = base.order_by(*order).limit(limit + 1).offset(offset).all()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
 
     items = [
         {
@@ -109,6 +127,7 @@ def list_catalog(
     return {
         "items": items,
         "total": total,
+        "has_more": has_more,
         "limit": limit,
         "offset": offset,
         "sort": sort if sort in _SORTS else "created_at",

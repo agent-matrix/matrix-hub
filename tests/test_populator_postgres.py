@@ -53,29 +53,77 @@ def _q(uri, sql, *args):
         return cur.fetchall() if cur.description else None
 
 
-def test_migration_backfills_existing_rows_and_is_idempotent(pg, monkeypatch):
+ROWS = [  # uid, type, created_at, source_url
+    ("mcp.io-github-a-notes.stdio.aaaaaaaaaa@1.0.0", "mcp_server", "2026-07-01", None),
+    ("mcp.io-github-a-notes.sse.bbbbbbbbbb@1.1.0", "mcp_server", "2026-07-27", None),
+    ("tool:tool.probe@0.0.1", "tool", "2026-12-02", None),
+    ("mcp_server:hello@0.1.0", "mcp_server", "2026-08-01",
+     "https://raw.githubusercontent.com/agent-matrix/catalog/main/servers/hello/manifest.json"),
+]
+
+
+def _legacy_rows(uri):
+    for uid, typ, created, src in ROWS:
+        _q(uri, "INSERT INTO entity (uid, type, name, version, tenant_id, quality_score, created_at, source_url)"
+                " VALUES (%s, %s, 'n', '1', 'public', 0, %s, %s)", uid, typ, created, src)
+
+
+def _freshness(uri):
+    return {r[0]: r[1:] for r in _q(uri, "SELECT uid, entity_key, first_seen_at::date::text, origin FROM entity")}
+
+
+def test_backfill_fills_existing_rows_in_batches(pg, monkeypatch, tmp_path):
     _legacy_schema(pg, monkeypatch)
-    rows = [  # uid, type, created_at, source_url
-        ("mcp.io-github-a-notes.stdio.aaaaaaaaaa@1.0.0", "mcp_server", "2026-07-01", None),
-        ("mcp.io-github-a-notes.sse.bbbbbbbbbb@1.1.0", "mcp_server", "2026-07-27", None),
-        ("tool:tool.probe@0.0.1", "tool", "2026-12-02", None),
-        ("mcp_server:hello@0.1.0", "mcp_server", "2026-08-01",
-         "https://raw.githubusercontent.com/agent-matrix/catalog/main/servers/hello/manifest.json"),
-    ]
-    for uid, typ, created, src in rows:
-        _q(pg, "INSERT INTO entity (uid, type, name, version, tenant_id, quality_score, created_at, source_url)"
-               " VALUES (%s, %s, 'n', '1', 'public', 0, %s, %s)", uid, typ, created, src)
+    _legacy_rows(pg)
     _migrate(pg, "head", monkeypatch)
     _migrate(pg, "head", monkeypatch)  # no-op second time
-    got = {r[0]: r[1:] for r in _q(pg, "SELECT uid, entity_key, first_seen_at::date::text, origin FROM entity")}
+    assert set(_freshness(pg).values()) == {(None, None, None)}  # the migration rewrites no row
+    mod = _populator(monkeypatch, pg, tmp_path)
+    db = mod.Database(pg)
+    assert mod.backfill_freshness(db, batch=1, vacuum_every=1) == (4, True)
+    assert mod.backfill_freshness(db) == (0, True)
+    db.close()
+    got = _freshness(pg)
     assert got["mcp.io-github-a-notes.sse.bbbbbbbbbb@1.1.0"] == ("mcp_server:mcp.io-github-a-notes", "2026-07-01", "catalog")
     assert got["tool:tool.probe@0.0.1"] == ("tool:tool.probe", "2026-12-02", None)
     assert got["mcp_server:hello@0.1.0"][2] == "catalog"
-    # Re-running the backfill SQL on the same data changes nothing.
-    _q(pg, "UPDATE alembic_version SET version_num = '9c4a1f7b3d2e'")
+    for uid, typ, _, _ in ROWS:  # same rules as the Python version
+        assert got[uid][0] == mod.entity_key(typ, uid)
+
+
+def test_backfill_continues_after_the_growth_limit_and_a_lost_connection(pg, monkeypatch, tmp_path):
+    _legacy_schema(pg, monkeypatch)
+    _legacy_rows(pg)
     _migrate(pg, "head", monkeypatch)
-    again = {r[0]: r[1:] for r in _q(pg, "SELECT uid, entity_key, first_seen_at::date::text, origin FROM entity")}
-    assert again == got
+    mod = _populator(monkeypatch, pg, tmp_path)
+    monkeypatch.setattr(mod, "BACKFILL_MAX_GROWTH_MB", -1)
+    db = mod.Database(pg)
+    assert mod.backfill_freshness(db, batch=2, vacuum_every=1) == (2, False)
+    monkeypatch.setattr(mod, "BACKFILL_MAX_GROWTH_MB", 250)
+    monkeypatch.setattr(mod, "RECONNECT_WAIT_S", 0)
+    run, lost = db.run, []
+
+    def run_and_drop_once(work):
+        if work.__name__ == "one_batch" and not lost:
+            lost.append(1)
+            _q(pg, "SELECT pg_terminate_backend(%s)", db.conn.info.backend_pid)
+        return run(work)
+
+    monkeypatch.setattr(db, "run", run_and_drop_once)
+    assert mod.backfill_freshness(db, batch=1) == (2, True) and lost
+    db.close()
+    assert _freshness(pg)["mcp.io-github-a-notes.sse.bbbbbbbbbb@1.1.0"][1] == "2026-07-01"
+
+
+def test_the_gateways_alembic_version_is_neither_read_nor_changed(pg, monkeypatch):
+    _legacy_schema(pg, monkeypatch)
+    # Shared database: the gateway owns alembic_version, the Hub has no table yet.
+    _q(pg, "DROP TABLE alembic_version_hub")
+    _q(pg, "CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY)")
+    _q(pg, "INSERT INTO alembic_version VALUES ('w7x8y9z0a1b2')")
+    _migrate(pg, "4b8f2c5d9e1a", monkeypatch)  # adopts the schema; the next one needs pg_trgm
+    assert _q(pg, "SELECT version_num FROM alembic_version_hub") == [("4b8f2c5d9e1a",)]
+    assert _q(pg, "SELECT version_num FROM alembic_version") == [("w7x8y9z0a1b2",)]
 
 
 def _write_catalog(root: Path, files: dict, generated: str):
@@ -88,7 +136,7 @@ def _write_catalog(root: Path, files: dict, generated: str):
     (root / "index.json").write_text(json.dumps({"generated_at": generated, "items": items}))
 
 
-def _run_populator(monkeypatch, pg, root: Path) -> int:
+def _populator(monkeypatch, pg, root: Path):
     monkeypatch.setenv("AIVEN_URL", pg)
     monkeypatch.setenv("CATALOG_INDEX_URL", (root / "index.json").as_uri())
     monkeypatch.setenv("CATALOG_RAW_BASE", root.as_uri() + "/")
@@ -97,7 +145,11 @@ def _run_populator(monkeypatch, pg, root: Path) -> int:
     spec = importlib.util.spec_from_file_location("populator", ROOT / "scripts/populate_aiven_from_catalog.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # reads the environment at import
-    return mod.main()
+    return mod
+
+
+def _run_populator(monkeypatch, pg, root: Path) -> int:
+    return _populator(monkeypatch, pg, root).main()
 
 
 def m(mid, version, **extra):
@@ -151,3 +203,46 @@ def test_populator_still_works_before_the_migration(pg, monkeypatch, tmp_path):
     _write_catalog(tmp_path, {"servers/n1/manifest.json": m("mcp.io-github-a-notes.stdio.aaaaaaaaaa", "1.0.0")}, "g1")
     assert _run_populator(monkeypatch, pg, tmp_path) == 0
     assert _q(pg, "SELECT uid FROM entity") == [("mcp.io-github-a-notes.stdio.aaaaaaaaaa@1.0.0",)]
+
+
+def _many(n):
+    return {f"servers/s{i}/manifest.json": m(f"mcp.io-github-a-s{i}.stdio.aaaaaaaaaa", "1.0.0") for i in range(n)}
+
+
+def test_populator_survives_a_dropped_connection_and_skips_unchanged_rows(pg, monkeypatch, tmp_path):
+    _legacy_schema(pg, monkeypatch)
+    _migrate(pg, "head", monkeypatch)
+    _write_catalog(tmp_path, _many(30), "g1")
+    mod = _populator(monkeypatch, pg, tmp_path)
+    monkeypatch.setattr(mod, "BATCH", 10)
+    monkeypatch.setattr(mod, "RECONNECT_WAIT_S", 0)
+    real, calls = mod.Database.run, []
+
+    def run(self, work):
+        if work.__name__ == "write":
+            calls.append(1)
+            if len(calls) == 2:
+                _q(pg, "SELECT pg_terminate_backend(%s)", self.conn.info.backend_pid)
+        return real(self, work)
+
+    monkeypatch.setattr(mod.Database, "run", run)
+    assert mod.main() == 0
+    assert _q(pg, "SELECT count(*) FROM entity") == [(30,)]
+    before = _q(pg, "SELECT uid, xmin::text FROM entity ORDER BY uid")
+    assert _run_populator(monkeypatch, pg, tmp_path) == 0
+    assert _q(pg, "SELECT uid, xmin::text FROM entity ORDER BY uid") == before  # not rewritten
+    stats = _q(pg, "SELECT stats FROM catalog_sync_state")[0][0]
+    assert (stats["inserts"], stats["updates"], stats["unchanged"]) == (0, 0, 30)
+
+
+def test_populator_fails_when_many_manifests_are_missing_or_writes_are_refused(pg, monkeypatch, tmp_path):
+    _legacy_schema(pg, monkeypatch)
+    _migrate(pg, "head", monkeypatch)
+    files = _many(20)
+    _write_catalog(tmp_path, files, "g1")
+    (tmp_path / "servers/s3/manifest.json").unlink()
+    assert _run_populator(monkeypatch, pg, tmp_path) == 1
+    assert _q(pg, "SELECT count(*) FROM entity") == [(19,)]
+    _write_catalog(tmp_path, dict(files, **{"servers/n/manifest.json": m("mcp.new.stdio.cccccccccc", "1.0.0")}), "g2")
+    assert _run_populator(monkeypatch, pg + ("&" if "?" in pg else "?") + "options=-cdefault_transaction_read_only%3Don",
+                          tmp_path) == 1

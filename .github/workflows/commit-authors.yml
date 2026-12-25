@@ -1,0 +1,43 @@
+# The owner's rule (CLAUDE.md): Claude is never an author, committer or
+# co-author. GitHub would list it as a contributor once such a commit is merged.
+name: Commit authors
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  no-claude:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refuse commits that credit Claude
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          credit='^co-authored-by:.*(@anthropic\.com|claude (code|opus|sonnet|haiku|fable)|: *claude *<)|^claude-session:|generated (with|by) \[?claude'
+          gh api "repos/$REPO/pulls/$PR/commits?per_page=100" --paginate > commits.json
+          bad=$(jq -r --arg credit "$credit" '
+            .[] | . as $c
+            | [.commit.author, .commit.committer]
+            | (any(.[]; ((.name // "") | test("^claude( (code|opus|sonnet|haiku|fable).*)?$"; "i"))
+                     or ((.email // "") | test("@anthropic\\.com$"; "i")))) as $person
+            | select($person or ($c.commit.message | split("\n") | any(.[]; test($credit; "i"))))
+            | "\($c.sha[0:7]) \($c.commit.message | split("\n")[0])"' commits.json)
+          # A squash merge can copy co-author lines from the description. Other
+          # mentions there do not create a contributor.
+          body=$(gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' | tr -d '\r')
+          if grep -iE '^co-authored-by:' <<<"$body" | grep -qiE "$credit"; then
+            bad="${bad:+$bad$'\n'}a co-author line in the pull request description"
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::Claude is credited here. Rewrite these commits with the owner as author and without the co-author lines (see CLAUDE.md)."
+            echo "$bad"
+            exit 1
+          fi
+          echo "No commit credits Claude."

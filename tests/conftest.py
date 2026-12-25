@@ -42,6 +42,7 @@ os.environ.setdefault("LOG_LEVEL", "WARNING")
 
 # Disable admin auth by default in tests (routes can still add Depends).
 os.environ.setdefault("API_TOKEN", "")
+os.environ.setdefault("ALLOW_ANONYMOUS_ADMIN", "true")
 
 # Provide harmless gateway defaults; tests stub actual network calls.
 os.environ.setdefault("MCP_GATEWAY_URL", "http://localhost:7200")

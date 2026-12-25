@@ -1,6 +1,8 @@
 name: "Deploy to Oracle Cloud"
 
 on:
+  # Only after a release publish: that is what moves the `latest` tag. After a
+  # manual publish, run this workflow by hand with the tag that was published.
   workflow_run:
     workflows: ["📦 Publish Docker (Docker Hub)"]
     types: [completed]
@@ -53,7 +55,8 @@ jobs:
 
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'release')
 
     timeout-minutes: 30
 
@@ -256,9 +259,15 @@ jobs:
           CONTAINER_GID: ${{ env.CONTAINER_GID }}
           ENV_BACKUPS_TO_KEEP: ${{ env.ENV_BACKUPS_TO_KEEP }}
           AIVEN_DATABASE_URL: ${{ secrets.AIVEN_DATABASE_URL }}
+          API_TOKEN: ${{ secrets.API_TOKEN }}
           SEARCH_LEXICAL_BACKEND: ${{ env.SEARCH_LEXICAL_BACKEND }}
         run: |
           set -euo pipefail
+
+          if [ -n "${API_TOKEN:-}" ] && ! [[ "$API_TOKEN" =~ ^[A-Za-z0-9_-]{24,}$ ]]; then
+            echo "::error::The API_TOKEN secret needs at least 24 characters, only letters, digits, - and _."
+            exit 1
+          fi
 
           ssh oci-prod \
               TAG="${TAG}" \
@@ -269,6 +278,7 @@ jobs:
               CONTAINER_GID="${CONTAINER_GID}" \
               ENV_BACKUPS_TO_KEEP="${ENV_BACKUPS_TO_KEEP}" \
               AIVEN_DATABASE_URL="${AIVEN_DATABASE_URL}" \
+              API_TOKEN="${API_TOKEN}" \
               SEARCH_LEXICAL_BACKEND="${SEARCH_LEXICAL_BACKEND}" \
               bash -s <<'DEPLOY_SCRIPT'
           set -euo pipefail
@@ -367,6 +377,21 @@ jobs:
           grep -q '^SEARCH_DEFAULT_MODE='     "$ENV_FILE" || echo 'SEARCH_DEFAULT_MODE=keyword' >> "$ENV_FILE"
           grep -q '^RERANK_DEFAULT='          "$ENV_FILE" || echo 'RERANK_DEFAULT=none'         >> "$ENV_FILE"
 
+          # The Hub must not import the catalog itself (see INGEST_MAX_MANIFESTS),
+          # and imported entries are all "pending" for the gateway.
+          for pair in INGEST_SCHED_ENABLED=false SEARCH_INCLUDE_PENDING_DEFAULT=true; do
+            key="${pair%%=*}"
+            sed -i "s|^${key}=.*|${pair}|" "$ENV_FILE"
+            grep -q "^${key}=" "$ENV_FILE" || echo "$pair" >> "$ENV_FILE"
+          done
+
+          if [ -n "${API_TOKEN:-}" ]; then
+            sed -i "s|^API_TOKEN=.*|API_TOKEN=${API_TOKEN}|" "$ENV_FILE"
+            grep -q '^API_TOKEN=' "$ENV_FILE" || echo "API_TOKEN=${API_TOKEN}" >> "$ENV_FILE"
+          elif ! grep -qE '^API_TOKEN=.+' "$ENV_FILE"; then
+            echo "::warning::No API_TOKEN secret and none in ${ENV_FILE}: images up to v0.1.9 then accept admin requests from anyone."
+          fi
+
           python3 - "$ENV_FILE" <<'PY'
           import pathlib, re, sys
           path = pathlib.Path(sys.argv[1])
@@ -390,8 +415,39 @@ jobs:
           echo "=== Pulling ${IMAGE}:${TAG} ==="
           docker pull "${IMAGE}:${TAG}"
 
+          echo "=== Migrating the database (the running Hub stays up) ==="
+          # Before anything is stopped: if this fails, the deploy ends here and
+          # the old container keeps serving. Images whose Alembic does not use
+          # alembic_version_hub never migrated this database, so skip those.
+          docker run --rm --memory 300m --env-file "${ENV_FILE}" -w /app \
+            --entrypoint bash "${IMAGE}:${TAG}" -c '
+              set -eo pipefail
+              if ! grep -q alembic_version_hub alembic/env.py; then
+                echo "This image does not migrate the shared database; skipping."; exit 0
+              fi
+              [ -n "${DATABASE_URL:-}" ] || . scripts/select_database_url.sh
+              .venv/bin/alembic upgrade head
+              .venv/bin/python scripts/check_schema_drift.py'
+
+          PREVIOUS="${CONTAINER}-previous"
+          DEPLOYED=0
+          roll_back() {
+            [ "$DEPLOYED" = 1 ] && return 0
+            docker ps -a --format '{{.Names}}' | grep -qx "$PREVIOUS" || return 0
+            echo "::warning::Deploy failed; starting the previous container again."
+            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+            docker rename "$PREVIOUS" "$CONTAINER"
+            docker start "$CONTAINER"
+          }
+
           echo "=== Stopping canonical and legacy containers ==="
-          for name in "$CONTAINER" "${LEGACY_NAMES[@]}"; do
+          if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+            docker rm -f "$PREVIOUS" >/dev/null 2>&1 || true
+            trap roll_back EXIT
+            docker stop "$CONTAINER" >/dev/null
+            docker rename "$CONTAINER" "$PREVIOUS"
+          fi
+          for name in "${LEGACY_NAMES[@]}"; do
             if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
               docker stop "$name" >/dev/null 2>&1 || true
               docker rm   "$name" >/dev/null 2>&1 || true
@@ -526,6 +582,7 @@ jobs:
             exit 1
           fi
 
+          DEPLOYED=1
           docker stats --no-stream "${CONTAINER}" 2>/dev/null | sed 's/^/  /' || true
           docker image prune -f || true
           echo "=== Deploy complete ==="
@@ -570,7 +627,8 @@ jobs:
         shell: bash
         run: |
           echo "::error::Deployment to OCI failed."
-          echo "Manual recovery on the Hub VM:"
+          echo "If the new container failed its checks, the previous one was started again."
+          echo "Manual recovery on the Hub VM, only if https://api.matrixhub.io/health does not answer:"
           echo "  cd ~/matrix-hub && docker stop matrix-hub 2>/dev/null || true && docker rm matrix-hub 2>/dev/null || true"
           echo "  docker volume create matrixhub_data >/dev/null"
           echo "  docker run --rm -v matrixhub_data:/app/data alpine:3.20 sh -lc 'mkdir -p /app/data/blobs && chown -R ${{ env.CONTAINER_UID }}:${{ env.CONTAINER_GID }} /app/data && chmod -R u+rwX,g+rwX /app/data'"
