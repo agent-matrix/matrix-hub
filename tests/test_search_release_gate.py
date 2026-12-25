@@ -44,29 +44,45 @@ def test_preflight_unavailable_database_fails_closed(monkeypatch):
     assert readiness.main() == 2
 
 
-@pytest.mark.parametrize("event,tag,expected_rc", [
-    ("workflow_dispatch", "latest", 1),
-    ("workflow_dispatch", "", 1),
-    ("workflow_dispatch", "sha-0000000", 1),
-    ("workflow_dispatch", "sha-abcdef0", 0),
-    ("workflow_run", "", 0),
+@pytest.mark.parametrize(("event", "ref", "hub", "expected_rc", "published"), [
+    ("workflow_dispatch", "master", 200, 0, "true"),
+    ("workflow_dispatch", "master", 404, 0, "false"),   # is built first
+    ("workflow_dispatch", "master", 503, 1, None),
+    ("workflow_dispatch", "ultimate", 200, 1, None),     # only master is deployed
+    ("workflow_run", "master", 200, 0, "true"),
+    ("workflow_run", "master", 404, 1, None),            # a release must have published it
 ])
-def test_tag_gate(tmp_path, event, tag, expected_rc):
+def test_image_is_always_the_deployed_commit(tmp_path, event, ref, hub, expected_rc, published):
     workflow = yaml.safe_load(
         (Path(__file__).resolve().parents[1] / ".github/workflows/deploy.yml").read_text()
     )
-    step = next(s for s in workflow["jobs"]["deploy"]["steps"] if s.get("id") == "tag")
+    step = next(s for s in workflow["jobs"]["image"]["steps"] if s.get("id") == "tag")
     out = tmp_path / "out"
+    curl = tmp_path / "curl"
+    curl.write_text(f'#!/bin/bash\necho "$*" > {tmp_path}/url\nprintf {hub}\n')
+    curl.chmod(0o755)
     result = subprocess.run(["bash", "-c", step["run"]], env={
-        "PATH": os.environ["PATH"], "EXPECTED_REVISION": "abcdef0" + "1" * 33,
-        "GITHUB_EVENT_NAME": event, "REQUESTED_TAG": tag, "GITHUB_OUTPUT": str(out),
-        "DOCKER_IMAGE": "fixture",
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "EXPECTED_REVISION": "abcdef0" + "1" * 33,
+        "GITHUB_EVENT_NAME": event, "GITHUB_REF": f"refs/heads/{ref}", "DEFAULT_REF": "refs/heads/master",
+        "GITHUB_OUTPUT": str(out), "DOCKER_IMAGE": "fixture/hub",
     }, capture_output=True, text=True)
-    assert result.returncode == expected_rc
-    if not expected_rc:
-        assert "TAG=sha-abcdef0" in out.read_text()
-    else:
+    assert result.returncode == expected_rc, result.stdout
+    if expected_rc:
         assert not out.exists()
+    else:
+        assert out.read_text().splitlines() == [
+            "TAG=sha-abcdef0", "REVISION=abcdef0" + "1" * 33, f"PUBLISHED={published}"]
+        assert "/fixture/hub/tags/sha-abcdef0" in (tmp_path / "url").read_text()
+
+
+def test_deploy_form_asks_for_nothing_required():
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/deploy.yml").read_text()
+    )
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]  # YAML reads "on" as True
+    assert list(inputs) == ["allow_gateway_migration"]
+    assert not inputs["allow_gateway_migration"]["required"]
+    assert workflow["jobs"]["build"]["uses"] == "./.github/workflows/dockerhub.yml"
 
 
 class Response(io.BytesIO):
@@ -155,6 +171,30 @@ def test_gateway_must_not_change_the_shared_database():
     assert "migrate" in verdict(["b"], {"c"}, known, False)
     assert verdict(["b"], {"c"}, known, True) is None
     assert "unknown" in verdict(["z"], {"c"}, known, True)       # after a rollback
+
+
+def test_gateway_waits_instead_of_restarting_for_ever(tmp_path):
+    """The generated start script, with a stand-in for the check and the gateway."""
+    import subprocess
+    import textwrap
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/deploy.yml").read_text()
+    a = text.index("<<'EOF_GW'\n") + len("<<'EOF_GW'\n")
+    script = textwrap.dedent(text[a:text.index("EOF_GW", a)].rstrip(" "))
+    (tmp_path / "venv").mkdir()
+    (tmp_path / ".venv/bin").mkdir(parents=True)
+    (tmp_path / ".venv/bin/activate").write_text("")
+    check = tmp_path / "check.py"
+    check.write_text("")
+    script = script.replace("/app/scripts/check_gateway_compat.py", str(check)).replace("/app/mcpgateway", str(tmp_path))
+    for code, expected in ((3, "SLEEP infinity"), (0, "GATEWAY"), (2, "GATEWAY")):
+        for name, body in {"python": f'case "$1" in *check.py) exit {code};; esac',
+                           "sleep": 'echo "SLEEP $*"', "mcpgateway": "echo GATEWAY"}.items():
+            f = tmp_path / name
+            f.write_text("#!/bin/bash\n" + body + "\n")
+            f.chmod(0o755)
+        out = subprocess.run(["bash", "-c", script], env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+                             capture_output=True, text=True, timeout=20)
+        assert out.returncode == 0 and expected in out.stdout, (code, out)
 
 
 def test_gateway_comes_from_one_immutable_image():

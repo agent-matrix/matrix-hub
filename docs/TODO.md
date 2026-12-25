@@ -69,9 +69,8 @@ isn't live yet.
 ### Deploy workflow (`.github/workflows/deploy.yml`)
 - `SEARCH_LEXICAL_BACKEND` is now configurable, resolved in this
   order:
-    1. `workflow_dispatch input lexical_backend` (one-shot override)
-    2. repo variable `SEARCH_LEXICAL_BACKEND`
-    3. literal default `none`.
+    1. repo variable `SEARCH_LEXICAL_BACKEND`
+    2. literal default `none`.
   Both `SEARCH_LEXICAL_BACKEND` and `SEARCH_BACKEND__LEXICAL` are
   written so Pydantic `AliasChoices` precedence can't sabotage the
   config.
@@ -198,8 +197,7 @@ Only after Phase 1 returns 200 locally:
 2. **Set the repo variable** `SEARCH_LEXICAL_BACKEND=pgtrgm`
    (Settings → Secrets and variables → Actions → Variables) so every
    future `Deploy to Oracle Cloud` run uses the production search
-   path. (Or use the `lexical_backend` workflow_dispatch input for a
-   one-shot.)
+   path.
 3. **Run** `Deploy to Oracle Cloud` (workflow_dispatch).
 4. **Verify**:
    ```bash
