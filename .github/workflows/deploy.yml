@@ -1,8 +1,8 @@
 name: "Deploy to Oracle Cloud"
 
 on:
-  # Only after a release publish: that is what moves the `latest` tag. After a
-  # manual publish, run this workflow by hand with the tag that was published.
+  # Only after a release publish, or an explicit manual SHA-tag selection.
+  # Never deploy the mutable latest alias.
   workflow_run:
     workflows: ["📦 Publish Docker (Docker Hub)"]
     types: [completed]
@@ -10,9 +10,8 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Docker image tag to deploy. Default: latest"
-        required: false
-        default: "latest"
+        description: "Required published sha-<7 hex> tag matching this workflow ref"
+        required: true
       lexical_backend:
         description: "SEARCH_LEXICAL_BACKEND (none | pgtrgm). Overrides the repo variable for one run."
         required: false
@@ -125,17 +124,20 @@ jobs:
       - name: Determine image tag
         id: tag
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ github.event.inputs.image_tag }}
+          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
-
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.image_tag || 'latest' }}"
-          else
-            TAG="latest"
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid expected revision"; exit 1; }
+          TAG="sha-${EXPECTED_REVISION:0:7}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$REQUESTED_TAG" != "$TAG" ]; then
+            echo "::error::Publish and explicitly select ${TAG}; latest and mismatched tags are refused."
+            exit 1
           fi
-
           echo "TAG=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Deploying ${DOCKER_IMAGE}:${TAG}"
+          echo "REVISION=${EXPECTED_REVISION}" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${DOCKER_IMAGE}:${TAG} (revision ${EXPECTED_REVISION})"
 
       - name: Configure SSH
         shell: bash
@@ -252,6 +254,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ steps.tag.outputs.TAG }}
+          EXPECTED_REVISION: ${{ steps.tag.outputs.REVISION }}
           TLS_HOST_DIR: ${{ env.TLS_HOST_DIR }}
           CONTAINER_MEMORY: ${{ env.CONTAINER_MEMORY }}
           CONTAINER_CPUS: ${{ env.CONTAINER_CPUS }}
@@ -271,6 +274,7 @@ jobs:
 
           ssh oci-prod \
               TAG="${TAG}" \
+              EXPECTED_REVISION="${EXPECTED_REVISION}" \
               TLS_HOST_DIR="${TLS_HOST_DIR}" \
               CONTAINER_MEMORY="${CONTAINER_MEMORY}" \
               CONTAINER_CPUS="${CONTAINER_CPUS}" \
@@ -284,7 +288,9 @@ jobs:
           set -euo pipefail
 
           IMAGE="ruslanmv/matrix-hub"
-          TAG="${TAG:-latest}"
+          TAG="${TAG:?explicit SHA tag required}"
+          EXPECTED_REVISION="${EXPECTED_REVISION:?revision required}"
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]] && [ "$TAG" = "sha-${EXPECTED_REVISION:0:7}" ] || exit 1
           CONTAINER="matrix-hub"
           LEGACY_NAMES=("matrixhub")
           TLS_DIR="${TLS_HOST_DIR:-/etc/ssl/matrixhub}"
@@ -319,6 +325,17 @@ jobs:
             exit 1
           fi
           sudo ls -l "${TLS_DIR}/cf-origin.pem" "${TLS_DIR}/cf-origin.key" | sed 's/^/  /'
+
+          echo "=== Pulling and verifying ${IMAGE}:${TAG} ==="
+          docker pull "${IMAGE}:${TAG}"
+          IMAGE_ID=$(docker image inspect --format '{{.Id}}' "${IMAGE}:${TAG}")
+          [[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Invalid image ID"; exit 1; }
+          ACTUAL_REVISION=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_ID")
+          [ "$ACTUAL_REVISION" = "$EXPECTED_REVISION" ] || {
+            echo "::error::Image revision does not match expected source"; exit 1;
+          }
+          echo "Verified image ID: $IMAGE_ID (revision $ACTUAL_REVISION)"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_ID"
 
           echo "=== Backing up .env (keeping last ${KEEP_BACKUPS}) ==="
           ENV_DIR="$(dirname "$ENV_FILE")"
@@ -412,22 +429,20 @@ jobs:
           echo "Effective search config:"
           grep -E '^(SEARCH_LEXICAL_BACKEND|SEARCH_VECTOR_BACKEND|SEARCH_BACKEND__LEXICAL|SEARCH_BACKEND__VECTOR|SEARCH_DEFAULT_MODE|RERANK_DEFAULT)=' "$ENV_FILE"
 
-          echo "=== Pulling ${IMAGE}:${TAG} ==="
-          docker pull "${IMAGE}:${TAG}"
-
           echo "=== Migrating the database (the running Hub stays up) ==="
-          # Before anything is stopped: if this fails, the deploy ends here and
-          # the old container keeps serving. Images whose Alembic does not use
-          # alembic_version_hub never migrated this database, so skip those.
+          # Before stopping anything, require the Hub-specific migration owner,
+          # canonical schema and valid search indexes. No old-image skip.
           docker run --rm --memory 300m --env-file "${ENV_FILE}" -w /app \
-            --entrypoint bash "${IMAGE}:${TAG}" -c '
+            --entrypoint bash "${IMAGE_ID}" -c '
               set -eo pipefail
-              if ! grep -q alembic_version_hub alembic/env.py; then
-                echo "This image does not migrate the shared database; skipping."; exit 0
-              fi
+              grep -q alembic_version_hub alembic/env.py || {
+                echo "Image does not support isolated Hub migrations."; exit 1;
+              }
               [ -n "${DATABASE_URL:-}" ] || . scripts/select_database_url.sh
+              : "${DATABASE_URL:?DATABASE_URL required}"
               .venv/bin/alembic upgrade head
-              .venv/bin/python scripts/check_schema_drift.py'
+              .venv/bin/python scripts/check_schema_drift.py
+              .venv/bin/python scripts/check_search_readiness.py'
 
           PREVIOUS="${CONTAINER}-previous"
           DEPLOYED=0
@@ -603,7 +618,7 @@ jobs:
             -v /home/ubuntu/supervisord.matrixhub.tls.conf:/etc/supervisor/conf.d/supervisord.conf:ro \
             -v /home/ubuntu/start-hub-tls.sh:/app/start-hub-tls.sh:ro \
             -v /home/ubuntu/start-gateway-4444.sh:/app/start-gateway-4444.sh:ro \
-            "${IMAGE}:${TAG}")
+            "${IMAGE_ID}")
           [ -n "$NEW_ID" ] || exit 1
           docker start "$NEW_ID" >/dev/null
 
@@ -640,6 +655,15 @@ jobs:
             exit 1
           fi
 
+          # Keep the identity-preserving rollback trap armed until search,
+          # not merely liveness, passes at both the new origin and public API.
+          echo "=== Search canaries (local origin) ==="
+          docker exec "$NEW_ID" /app/.venv/bin/python /app/scripts/search_smoke.py \
+            --base-url https://127.0.0.1:443 --insecure-loopback --expected-revision "$EXPECTED_REVISION"
+          echo "=== Search canaries (external API) ==="
+          docker exec "$NEW_ID" /app/.venv/bin/python /app/scripts/search_smoke.py \
+            --base-url https://api.matrixhub.io --expected-revision "$EXPECTED_REVISION"
+
           DEPLOYED=1
           docker stats --no-stream "${CONTAINER}" 2>/dev/null | sed 's/^/  /' || true
           docker image prune -f || true
@@ -662,13 +686,17 @@ jobs:
             exit 1
           fi
 
+      - name: Verify website search proxy
+        shell: bash
+        run: python3 scripts/search_smoke.py --base-url https://www.matrixhub.io --proxy
+
       - name: Deployment summary
         if: always()
         shell: bash
         run: |
           {
             echo "## OCI deployment"; echo
-            echo "- Image: \`${{ env.DOCKER_IMAGE }}:${{ steps.tag.outputs.TAG || 'latest' }}\`"
+            echo "- Image: \`${{ env.DOCKER_IMAGE }}:${{ steps.tag.outputs.TAG || 'not selected' }}\`"
             echo "- Host: \`${{ secrets.OCI_HOST }}\`  User: \`${{ secrets.OCI_USER }}\`"
             echo "- Container: \`${{ env.CONTAINER_NAME }}\` (memory=${{ env.CONTAINER_MEMORY }}, cpus=${{ env.CONTAINER_CPUS }}, uid=${{ env.CONTAINER_UID }})"
             echo "- TLS dir: \`${{ env.TLS_HOST_DIR }}\`"
