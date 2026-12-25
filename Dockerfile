@@ -1,3 +1,13 @@
+# The MCP gateway shares the Hub's database and migrates its own tables when it
+# starts. Another version therefore changes the database, and after a rollback
+# the previous image's gateway cannot start. So a Hub release carries the gateway
+# that already runs in production, copied from that image (tag sha-d3ccb80,
+# mcp-context-forge commit ca6c1e8). Building that commit again does not work:
+# its dependencies are not pinned and today's versions break it.
+# To upgrade the gateway, see docs/search-release-gate.md.
+ARG GATEWAY_IMAGE=docker.io/ruslanmv/matrix-hub@sha256:dcc5cc7d83a561438a7581f91eba56651e9d1c059d5491050e6ff6b9c34edebf
+FROM ${GATEWAY_IMAGE} AS gateway
+
 # Stage 1: Build the virtual environments
 FROM python:3.11-slim AS builder
 
@@ -5,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-# Build toolchain & git (for cloning gateway)
+# Build toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential gcc g++ libpq-dev git \
  && rm -rf /var/lib/apt/lists/*
@@ -30,20 +40,8 @@ RUN python -m venv /app/.venv && \
       'httpx[http2]'
 
 # --- Gateway Setup ---
-# Allow pinning a specific ref/tag/branch at build time: --build-arg GATEWAY_REF=<ref>
-# v1.0.7 is the last mcp-context-forge release that supports Python 3.11 (this
-# image); main and v1.0.8+ require 3.12 and broke the v0.1.9 release build.
-ARG GATEWAY_REF=v1.0.7
-RUN git clone --depth 1 --branch "${GATEWAY_REF}" https://github.com/IBM/mcp-context-forge.git /app/mcpgateway
-
-# Create Gateway venv and install (+ psycopg to support Postgres)
-RUN python -m venv /app/mcpgateway/.venv && \
-    /app/mcpgateway/.venv/bin/pip install --upgrade pip && \
-    /app/mcpgateway/.venv/bin/pip install \
-      ./mcpgateway \
-      'uvicorn[standard]' \
-      gunicorn \
-      'psycopg[binary]'
+# The MCP gateway, exactly as it runs in production (see the top of this file).
+COPY --from=gateway /app/mcpgateway /app/mcpgateway
 
 # 🚫 Guard: remove any stray SQLite DBs from the build context (belt-and-suspenders)
 RUN find /app -maxdepth 4 \( -name "*.db" -o -name "*.sqlite" -o -name "mcp.db" \) -print -delete || true
@@ -99,6 +97,10 @@ RUN groupadd --system app && useradd --system -g app --home /app app && \
     chown -R app:app /app
 
 USER app
+
+# Last, because it differs in every build and would invalidate the layers after it.
+ARG BUILD_COMMIT=unknown
+ENV MATRIX_BUILD_COMMIT=${BUILD_COMMIT}
 
 EXPOSE 443 4444
 

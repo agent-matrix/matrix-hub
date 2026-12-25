@@ -20,6 +20,7 @@ from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse, JSONResponse
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -159,6 +160,16 @@ def search_catalog(
         )
     except HTTPException:
         raise
+    except DBAPIError as exc:
+        # Distinguish cancellation / missing schema from a legitimate empty search.
+        # Avoid dumping SQL or query content from the database exception.
+        sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+        reason = {"57014": "QueryTimeout", "42703": "SchemaNotReady"}.get(sqlstate, "DatabaseError")
+        log.error("catalog.search db failure rid=%s sqlstate=%s reason=%s", rid, sqlstate, reason)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "SearchFailed", "reason": reason},
+        ) from exc
     except Exception as exc:  # pragma: no cover - defensive
         log.exception(
             "catalog.search failed",

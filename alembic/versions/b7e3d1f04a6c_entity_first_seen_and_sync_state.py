@@ -80,6 +80,9 @@ def upgrade() -> None:
         with op.get_context().autocommit_block():
             for name in ("entity_key", "first_seen_at"):
                 create_index_concurrently(op, f"ix_entity_{name}", f"ON entity ({name})")
+            # Without statistics for the new columns the planner guesses, and
+            # chose a walk over the whole table for searches without results.
+            op.execute("ANALYZE entity (entity_key, first_seen_at)")
         return
 
     for name in ("entity_key", "first_seen_at"):

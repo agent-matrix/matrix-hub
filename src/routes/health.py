@@ -7,6 +7,9 @@ Health endpoints for Matrix Hub.
 
 from __future__ import annotations
 
+import os
+import re
+
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -33,3 +36,11 @@ def health(response: Response, check_db: bool = Query(False), db: Session = Depe
             payload.update(status="error", db="error")
             response.status_code = 503
     return payload
+
+
+@router.get("/version")
+def version(response: Response):
+    """Report only the nonsecret immutable build revision; never cache it."""
+    revision = os.environ.get("MATRIX_BUILD_COMMIT", "")
+    response.headers["Cache-Control"] = "no-store"
+    return {"build_commit": revision if re.fullmatch(r"[a-f0-9]{40}", revision) else "unknown"}

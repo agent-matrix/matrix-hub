@@ -84,7 +84,13 @@ def _fallback_uid_or_slug_hit(
         qb = qb.filter(Entity.type.in_(types))
 
     qb = _ready_filter_query(qb, include_pending)
-    ent = qb.order_by(Entity.created_at.desc()).first()
+    # Pick the newest here, not with ORDER BY ... LIMIT 1: for that Postgres may
+    # walk the whole created_at index when nothing matches, which happened right
+    # after entity_key was added (no statistics yet). All versions of the key are
+    # compared, but only their dates are read.
+    versions = qb.with_entities(Entity.created_at, Entity.uid).all()
+    newest = max(versions, key=lambda v: (v[0] is not None, v[0], v[1]), default=None)
+    ent = db.get(Entity, newest[1]) if newest else None
     if not ent:
         return []
 
