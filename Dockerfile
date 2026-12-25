@@ -52,6 +52,9 @@ RUN find /app -maxdepth 4 \( -name "*.db" -o -name "*.sqlite" -o -name "mcp.db" 
 # Stage 2: Runtime image
 FROM python:3.11-slim AS runtime
 
+ARG BUILD_COMMIT=unknown
+ENV MATRIX_BUILD_COMMIT=${BUILD_COMMIT}
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
