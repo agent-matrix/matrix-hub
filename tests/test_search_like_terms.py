@@ -114,3 +114,38 @@ def test_search_endpoint_finds_multi_word_query(client, db_session):
                                               "include_pending": "true", "with_rag": "false"})
     assert r.status_code == 200, r.text
     assert [i["id"] for i in r.json()["items"]] == ["mcp_server:gh@1"]
+
+
+def test_slug_fallback_is_not_ordered_by_the_database(db_session):
+    """ORDER BY created_at LIMIT 1 made Postgres walk the table when nothing matched."""
+    from sqlalchemy import event
+
+    from src.services.search.engine import _fallback_uid_or_slug_hit
+
+    seen = []
+    engine = db_session.get_bind()
+    listener = lambda conn, cur, sql, *a: seen.append(sql)  # noqa: E731
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        assert _fallback_uid_or_slug_hit(db_session, "zz-no-such-slug", None, True) == []
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    assert seen and "ORDER BY" not in seen[-1].upper()
+
+
+def test_slug_fallback_returns_the_newest_of_many_versions(db_session):
+    from datetime import datetime, timedelta
+
+    from src.models import Entity
+    from src.services.search.engine import _fallback_uid_or_slug_hit
+
+    start = datetime(2026, 1, 1)
+    for i in range(251):
+        db_session.add(Entity(uid=f"tool:manyver@{i}", type="tool", name="Many versions", version=str(i),
+                              entity_key="tool:manyver", created_at=start + timedelta(minutes=i)))
+    db_session.commit()
+    try:
+        assert [h["entity_id"] if isinstance(h, dict) else h.entity_id for h in _fallback_uid_or_slug_hit(db_session, "manyver", None, True)] == ["tool:manyver@250"]
+    finally:
+        db_session.query(Entity).filter(Entity.entity_key == "tool:manyver").delete()
+        db_session.commit()

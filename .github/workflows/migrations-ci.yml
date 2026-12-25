@@ -28,6 +28,8 @@ on:
       - "scripts/_alembic_heal.py"
       - "scripts/repair_db.py"
       - "scripts/check_schema_drift.py"
+      - "scripts/check_search_readiness.py"
+      - "tests/test_search_watsonx.py"
       - "scripts/populate_aiven_from_catalog.py"
       - ".github/workflows/migrations-ci.yml"
 
@@ -135,3 +137,29 @@ jobs:
 
       - name: 7) Search regression tests (HTTP 200 even with no matches)
         run: pytest -q tests/test_search_regressions.py
+
+      - name: 8) Search index gate catches missing indexes (disposable CI database)
+        run: |
+          python scripts/check_search_readiness.py
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ["DATABASE_URL"].replace("+psycopg", "")) as conn:
+              conn.execute("DROP INDEX ix_entity_entity_key")
+          PY
+          rc=0
+          python scripts/check_search_readiness.py || rc=$?
+          if [ "$rc" != "2" ]; then
+            echo "FAIL: missing search index did not fail as expected"; exit 1
+          fi
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ["DATABASE_URL"].replace("+psycopg", "")) as conn:
+              conn.execute("CREATE INDEX ix_entity_entity_key ON entity (entity_key)")
+          PY
+          python scripts/check_search_readiness.py
+
+      - name: 9) Exact website search regression cases (indexed keyword fallback)
+        env:
+          SEARCH_LEXICAL_BACKEND: none
+          SEARCH_BACKEND__LEXICAL: none
+        run: pytest -q tests/test_search_watsonx.py
