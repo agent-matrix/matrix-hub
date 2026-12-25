@@ -1,23 +1,16 @@
 name: "Deploy to Oracle Cloud"
 
 on:
-  # Only after a release publish, or an explicit manual SHA-tag selection.
-  # Never deploy the mutable latest alias.
+  # Run workflow: deploys the newest commit of master and builds its image
+  # first if needed. Publishing a release deploys that release.
   workflow_run:
     workflows: ["📦 Publish Docker (Docker Hub)"]
     types: [completed]
 
   workflow_dispatch:
     inputs:
-      image_tag:
-        description: "Required published sha-<7 hex> tag matching this workflow ref"
-        required: true
-      lexical_backend:
-        description: "SEARCH_LEXICAL_BACKEND (none | pgtrgm). Overrides the repo variable for one run."
-        required: false
-        default: ""
       allow_gateway_migration:
-        description: "Let the bundled gateway migrate its tables. Back up first: a rollback cannot undo it."
+        description: "Gateway upgrade only: let it change its database tables (back up first). Normally leave this off."
         type: boolean
         required: false
         default: false
@@ -43,24 +36,75 @@ env:
   ENV_BACKUPS_TO_KEEP: 10
   # Search backend the deploy writes into the VM's .env on every run.
   # Resolution order:
-  #   1. workflow_dispatch input `lexical_backend` (one-shot override)
-  #   2. repo variable `SEARCH_LEXICAL_BACKEND`
-  #   3. literal default `none`
+  #   1. repo variable `SEARCH_LEXICAL_BACKEND`
+  #   2. literal default `none`
   # We write BOTH `SEARCH_LEXICAL_BACKEND` and `SEARCH_BACKEND__LEXICAL`
   # to the same value because src/config.py prefers `SEARCH_BACKEND__LEXICAL`
   # (Pydantic AliasChoices) — setting only one would silently keep the other
   # at its previous value.
-  SEARCH_LEXICAL_BACKEND: ${{ github.event.inputs.lexical_backend || vars.SEARCH_LEXICAL_BACKEND || 'none' }}
+  SEARCH_LEXICAL_BACKEND: ${{ vars.SEARCH_LEXICAL_BACKEND || 'none' }}
 
 jobs:
-  deploy:
-    name: Deploy to OCI
+  image:
+    name: Find this commit's image
     runs-on: ubuntu-latest
-
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'release')
+    timeout-minutes: 5
+    outputs:
+      TAG: ${{ steps.tag.outputs.TAG }}
+      REVISION: ${{ steps.tag.outputs.REVISION }}
+      PUBLISHED: ${{ steps.tag.outputs.PUBLISHED }}
+    steps:
+      - name: Determine image tag
+        id: tag
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid expected revision"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "$DEFAULT_REF" ]; then
+            echo "::error::Only ${DEFAULT_REF#refs/heads/} can be deployed. Choose it under 'Use workflow from'."
+            exit 1
+          fi
+          TAG="sha-${EXPECTED_REVISION:0:7}"
+          CODE="$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 --max-time 20 \
+            "https://hub.docker.com/v2/repositories/${DOCKER_IMAGE}/tags/${TAG}")"
+          case "$CODE" in
+            200) PUBLISHED=true;  echo "::notice::Deploying ${DOCKER_IMAGE}:${TAG}" ;;
+            404) PUBLISHED=false
+                 if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+                   echo "::error::The release's image ${TAG} was not published."; exit 1
+                 fi
+                 echo "::notice::${DOCKER_IMAGE}:${TAG} does not exist yet; building it first." ;;
+            *) echo "::error::Docker Hub answered ${CODE}. Try again later."; exit 1 ;;
+          esac
+          {
+            echo "TAG=${TAG}"
+            echo "REVISION=${EXPECTED_REVISION}"
+            echo "PUBLISHED=${PUBLISHED}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build the image
+    needs: image
+    if: needs.image.outputs.PUBLISHED == 'false'
+    uses: ./.github/workflows/dockerhub.yml
+    secrets: inherit
+
+  deploy:
+    name: Deploy to OCI
+    runs-on: ubuntu-latest
+    needs: [image, build]
+
+    # "build" is skipped when the image exists; a failed build stops here.
+    if: >-
+      !cancelled() && needs.image.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
 
     timeout-minutes: 30
 
@@ -125,24 +169,6 @@ jobs:
           fi
 
           echo "::notice::SEARCH_LEXICAL_BACKEND will be written to the VM .env as: ${{ env.SEARCH_LEXICAL_BACKEND }}"
-
-      - name: Determine image tag
-        id: tag
-        shell: bash
-        env:
-          REQUESTED_TAG: ${{ github.event.inputs.image_tag }}
-          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
-        run: |
-          set -euo pipefail
-          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid expected revision"; exit 1; }
-          TAG="sha-${EXPECTED_REVISION:0:7}"
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$REQUESTED_TAG" != "$TAG" ]; then
-            echo "::error::Publish and explicitly select ${TAG}; latest and mismatched tags are refused."
-            exit 1
-          fi
-          echo "TAG=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "REVISION=${EXPECTED_REVISION}" >> "$GITHUB_OUTPUT"
-          echo "Deploying ${DOCKER_IMAGE}:${TAG} (revision ${EXPECTED_REVISION})"
 
       - name: Configure SSH
         shell: bash
@@ -258,8 +284,8 @@ jobs:
       - name: Deploy via SSH
         shell: bash
         env:
-          TAG: ${{ steps.tag.outputs.TAG }}
-          EXPECTED_REVISION: ${{ steps.tag.outputs.REVISION }}
+          TAG: ${{ needs.image.outputs.TAG }}
+          EXPECTED_REVISION: ${{ needs.image.outputs.REVISION }}
           TLS_HOST_DIR: ${{ env.TLS_HOST_DIR }}
           CONTAINER_MEMORY: ${{ env.CONTAINER_MEMORY }}
           CONTAINER_CPUS: ${{ env.CONTAINER_CPUS }}
@@ -436,12 +462,47 @@ jobs:
           echo "Effective search config:"
           grep -E '^(SEARCH_LEXICAL_BACKEND|SEARCH_VECTOR_BACKEND|SEARCH_BACKEND__LEXICAL|SEARCH_BACKEND__VECTOR|SEARCH_DEFAULT_MODE|RERANK_DEFAULT)=' "$ENV_FILE"
 
+          PREVIOUS="${CONTAINER}-previous"
+          # Deploy logs are public: count known errors in a container's log and
+          # print nothing else from it. A closed list, because a pattern such as
+          # "any word ending in Error" can also match part of a query or a secret.
+          log_kinds() {
+            local errors='QueryCanceled|UndefinedColumn|UndefinedTable|OperationalError|ProgrammingError|ValidationError|SecurityConfigurationError|CommandError|ImportError|ModuleNotFoundError|PermissionError|FileNotFoundError|MemoryError'
+            local states='sqlstate=(57014|42703|42P01|08006|25006|53100|53300)'
+            local exits='exited: (hub|gateway) \((exit status|terminated by SIGKILL)'
+            docker logs "$1" 2>&1 | grep -owE "${errors}|${states}|${exits}" \
+              | sort | uniq -c || echo "  none of the known kinds"
+          }
+          gateway_up() {
+            docker exec "$1" curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:4444/health >/dev/null 2>&1
+          }
+          GATEWAY_WAS_UP=0
+          GATEWAY_HOLD=0
+
           echo "=== Checking the bundled gateway against this server ==="
           # The gateway migrates its tables in the same database when it starts,
           # and a container rollback cannot undo that.
+          rc=0
           docker run --rm --memory 300m --env-file "${ENV_FILE}" -w /app/mcpgateway \
             -e ALLOW_GATEWAY_MIGRATION="${ALLOW_GATEWAY_MIGRATION:-false}" \
-            --entrypoint .venv/bin/python "${IMAGE_ID}" /app/scripts/check_gateway_compat.py
+            --entrypoint .venv/bin/python "${IMAGE_ID}" /app/scripts/check_gateway_compat.py || rc=$?
+          if [ "$rc" = 3 ]; then
+            # The database's revision is not one of the gateway's (the Hub used
+            # to write its own there), so this gateway cannot start. If the
+            # running one is down as well, that is an old fault and must not
+            # keep a broken search in production.
+            for _ in 1 2 3; do
+              if gateway_up "$CONTAINER"; then
+                echo "::error::The gateway works now and this image's gateway would not start."
+                exit 1
+              fi
+              sleep "${GATEWAY_PAUSE:-3}"
+            done
+            GATEWAY_HOLD=1
+            echo "::warning::The MCP gateway was already down: its database revision is not its own. It stays off; the Hub is deployed."
+          elif [ "$rc" != 0 ]; then
+            exit "$rc"
+          fi
 
           echo "=== Migrating the database (the running Hub stays up) ==="
           # Before stopping anything, require the Hub-specific migration owner,
@@ -458,21 +519,6 @@ jobs:
               .venv/bin/python scripts/check_schema_drift.py
               .venv/bin/python scripts/check_search_readiness.py'
 
-          PREVIOUS="${CONTAINER}-previous"
-          # Deploy logs are public: count known errors in a container's log and
-          # print nothing else from it. A closed list, because a pattern such as
-          # "any word ending in Error" can also match part of a query or a secret.
-          log_kinds() {
-            local errors='QueryCanceled|UndefinedColumn|UndefinedTable|OperationalError|ProgrammingError|ValidationError|SecurityConfigurationError|CommandError|ImportError|ModuleNotFoundError|PermissionError|FileNotFoundError|MemoryError'
-            local states='sqlstate=(57014|42703|42P01|08006|25006|53100|53300)'
-            local exits='exited: (hub|gateway) \((exit status|terminated by SIGKILL)'
-            docker logs "$1" 2>&1 | grep -owE "${errors}|${states}|${exits}" \
-              | sort | uniq -c || echo "  none of the known kinds"
-          }
-          gateway_up() {
-            docker exec "$1" curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:4444/health >/dev/null 2>&1
-          }
-          GATEWAY_WAS_UP=0
           DEPLOYED=0
           ORIGINAL_ID=""
           NEW_ID=""
@@ -604,6 +650,17 @@ jobs:
           cd /app/mcpgateway
           . .venv/bin/activate
           set -a; [ -f .env ] && . ./.env; set +a
+          # With a database revision that is not its own the gateway cannot start.
+          # Wait instead of exiting, or supervisor restarts it for ever and takes
+          # the small server's CPU away from the Hub.
+          rc=0
+          if [ -f /app/scripts/check_gateway_compat.py ]; then
+            python /app/scripts/check_gateway_compat.py || rc=$?
+          fi
+          if [ "$rc" = 3 ]; then
+            echo "[gateway] off: see docs/search-release-gate.md"
+            exec sleep infinity
+          fi
           python -m mcpgateway.db
           unset HOST PORT
           echo "[gateway] starting on :4444"
@@ -707,7 +764,7 @@ jobs:
           # A gateway that worked before must work now. One that was already down
           # is reported, but is no reason to bring back a Hub with broken search.
           tries=0
-          until gateway_up "$NEW_ID"; do
+          until [ "$GATEWAY_HOLD" = 1 ] || gateway_up "$NEW_ID"; do
             tries=$((tries + 1))
             if [ "$tries" -ge "${GATEWAY_TRIES:-40}" ]; then
               if [ "$GATEWAY_WAS_UP" = 1 ]; then
@@ -719,7 +776,8 @@ jobs:
             fi
             sleep "${GATEWAY_PAUSE:-3}"
           done
-          [ "$tries" -ge "${GATEWAY_TRIES:-40}" ] || echo "Gateway /health OK"
+          if [ "$GATEWAY_HOLD" = 1 ]; then echo "Off, as before this deploy"
+          elif [ "$tries" -lt "${GATEWAY_TRIES:-40}" ]; then echo "Gateway /health OK"; fi
 
           DEPLOYED=1
           docker stats --no-stream "${CONTAINER}" 2>/dev/null | sed 's/^/  /' || true
@@ -753,7 +811,7 @@ jobs:
         run: |
           {
             echo "## OCI deployment"; echo
-            echo "- Image: \`${{ env.DOCKER_IMAGE }}:${{ steps.tag.outputs.TAG || 'not selected' }}\`"
+            echo "- Image: \`${{ env.DOCKER_IMAGE }}:${{ needs.image.outputs.TAG || 'not selected' }}\`"
             echo "- Host: \`${{ secrets.OCI_HOST }}\`  User: \`${{ secrets.OCI_USER }}\`"
             echo "- Container: \`${{ env.CONTAINER_NAME }}\` (memory=${{ env.CONTAINER_MEMORY }}, cpus=${{ env.CONTAINER_CPUS }}, uid=${{ env.CONTAINER_UID }})"
             echo "- TLS dir: \`${{ env.TLS_HOST_DIR }}\`"

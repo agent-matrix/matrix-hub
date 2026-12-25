@@ -14,9 +14,11 @@ The SQL error in the production log itself has not been read. The deploy prints 
 
 ## Deploying a release
 
-1. **Merge to `master`, then build.** Actions → "Publish Docker (Docker Hub)" → branch `master`, with a new version number. The image gets the tag `sha-<first 7 characters of the commit>`. A build of an older commit is refused by the deploy.
+1. **Merge to `master`.**
 2. **Make sure the database can be restored** (next section).
-3. **Deploy.** Actions → "Deploy to Oracle Cloud" → branch `master`, `image_tag` = that `sha-…` tag, `lexical_backend` = `none`, `allow_gateway_migration` off.
+3. **Deploy.** Actions → "Deploy to Oracle Cloud" → Run workflow → Run workflow. There is nothing to fill in: it deploys the newest commit of `master` and builds its Docker image first if that does not exist yet, which takes about five minutes.
+
+Publishing a GitHub release builds and deploys that release. The search backend comes from the repository variable `SEARCH_LEXICAL_BACKEND` (default `none`).
 
 While the old Hub keeps serving, the deploy verifies the image's commit, checks the bundled gateway, migrates the Hub's tables and checks the schema and the search indexes. Any failure ends the deploy there. It then starts the new container and searches through the origin and the public API. Each search must be correct and answer within 2.5 s, with up to four attempts for a cold cache. The MCP gateway must answer on port 4444 if it did before the deploy. If any of these fails, the old container is started again. The website's search API and its rendered search page are checked last; a failure there marks the run as failed but leaves a healthy Hub in place.
 
@@ -32,6 +34,8 @@ The Hub's migration only adds: five nullable columns, two indexes and the tables
 ## The MCP gateway
 
 The gateway shares this database and migrates its own tables when it starts, so the image carries the gateway that already runs in production, copied from that image by digest. Do not delete the tag `sha-d3ccb80` from Docker Hub while the Dockerfile refers to it.
+
+**In production the gateway cannot start (found on 25 December 2026).** The shared table `alembic_version` holds the Hub's old revision `9c4a1f7b3d2e`, written before the Hub had a version table of its own. The gateway stops with `Can't locate revision`, and supervisor kept restarting it. The deploy now leaves it switched off and deploys the Hub; it refuses only if the running gateway does work. To bring it back: take a backup, set a strong admin password and secrets (port 4444 would otherwise open with the defaults), check that the gateway's tables match its revision `w7x8y9z0a1b2`, and only then correct the marker.
 
 Upgrade the gateway in a release of its own. v1.0.7 refuses secrets shorter than 32 characters, and supervisor would restart it over and over on this small server. With longer secrets it migrates its tables, after which the previous gateway cannot start (`Can't locate revision`). So first replace the short secrets, taking into account that credentials already stored with the old encryption secret can no longer be read, then take a backup, then deploy with `allow_gateway_migration` on.
 

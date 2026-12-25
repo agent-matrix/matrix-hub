@@ -83,6 +83,11 @@ elif op == "start":
         sys.exit(13)
     state[cid]["running"] = True
     save()
+elif op == "run":
+    if "/app/scripts/check_gateway_compat.py" in args and scenario.startswith("foreign_revision"):
+        sys.exit(3)
+    if "/app/scripts/check_gateway_compat.py" in args and scenario == "gateway_refused":
+        sys.exit(2)
 elif op == "logs":
     print("sqlalchemy.exc.QueryCanceled postgresql://user:secret@db/x sqlstate=57014")
     print("Authorization: Bearer secretCredentialError query=secretQueryException")
@@ -97,7 +102,7 @@ elif op == "exec":
             sys.exit(28 if state["original"]["probes"] < 3 else 0)
         if scenario == "gateway_slow_then_broken":
             sys.exit(28)
-        sys.exit(1 if scenario == "gateway_always_down" or (scenario == "gateway_broken" and args[0] == "new") else 0)
+        sys.exit(1 if scenario in ("gateway_always_down", "foreign_revision_down") or (scenario == "gateway_broken" and args[0] == "new") else 0)
     if scenario == "local_search_failure" and "--insecure-loopback" in args:
         sys.exit(14)
     if scenario == "public_search_failure" and "--insecure-loopback" not in args:
@@ -138,6 +143,9 @@ def _deploy_fragments():
         ("gateway_broken", 1),
         ("gateway_always_down", 0),
         ("gateway_slow_then_broken", 1),
+        ("foreign_revision_down", 0),
+        ("foreign_revision_up", 1),
+        ("gateway_refused", 2),
         ("unexpected_replacement", 10),
         ("first_deploy", 0),
     ],
@@ -163,7 +171,7 @@ def test_deploy_rollback_preserves_identity(tmp_path, scenario, exit_code):
         "IMAGE=fixture TAG=test IMAGE_ID=fixture-image EXPECTED_REVISION=fixture-sha\n"
         + rollback + "\n" + create + "\n"
         + (canaries if scenario in ("healthy", "first_deploy", "gateway_broken", "gateway_always_down",
-                                    "gateway_slow_then_broken",
+                                    "gateway_slow_then_broken", "foreign_revision_down",
                                     "local_search_failure",
                                     "public_search_failure") else "exit 3\n")
     )
@@ -185,7 +193,7 @@ def test_deploy_rollback_preserves_identity(tmp_path, scenario, exit_code):
     final = json.loads(state_file.read_text())
     for private in ("secret", "AB123", "570149", "fixture.invalid"):
         assert private not in result.stdout
-    if scenario in ("healthy", "first_deploy", "gateway_always_down"):
+    if scenario in ("healthy", "first_deploy", "gateway_always_down", "foreign_revision_down"):
         assert final["new"] == {"name": "matrix-hub", "running": True}
         if scenario == "healthy":
             assert final["original"] == {"name": "matrix-hub-previous", "running": False}

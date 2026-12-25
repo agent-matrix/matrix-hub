@@ -8,6 +8,8 @@ on:
       version:
         description: "Release tag (e.g., v1.2.3 or 1.2.3)"
         required: true
+  # The deploy workflow builds the commit it deploys; that image has no release number.
+  workflow_call:
 
 permissions:
   contents: read
@@ -34,6 +36,9 @@ jobs:
             RAW="${GITHUB_REF#refs/tags/}"
           else
             RAW="${{ github.event.inputs.version }}"
+            if [ -z "$RAW" ]; then
+              RAW="$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' pyproject.toml | head -n1)-g${GITHUB_SHA::7}"
+            fi
           fi
           if [ -z "$RAW" ]; then
             echo "Version not provided."; exit 1
