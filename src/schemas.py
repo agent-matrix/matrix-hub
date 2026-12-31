@@ -11,7 +11,7 @@ from __future__ import annotations
 import json # <-- 1. IMPORT
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Literal, Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator # <-- 2. IMPORT field_validator
 
@@ -64,7 +64,25 @@ def _coerce_str_to_list(value: Any) -> List[str]:
 
 # ---------------- Search results ----------------
 
+class ReleaseIdentity(BaseModel, frozen=True):
+    publisher: str = Field(min_length=1, max_length=255)
+    product_id: str = Field(min_length=1, max_length=255)
+    version: str = Field(min_length=1, max_length=128)
+    transport: str = Field(min_length=1, max_length=64)
+    artifact_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class CatalogEvidence(BaseModel):
+    status: Literal["verified", "failed", "uncertain", "stale", "untested", "unavailable"]
+    release: Optional[ReleaseIdentity] = None
+    checked_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    runtime: Optional[str] = None
+    proof_ref: Optional[str] = None
+
+
 class SearchItem(BaseModel):
+    evidence: Optional[CatalogEvidence] = None
     id: str
     type: str
     name: str
@@ -104,6 +122,7 @@ class SearchResponse(BaseModel):
 # ---------------- Entity detail ----------------
 
 class EntityDetail(BaseModel):
+    evidence: Optional[CatalogEvidence] = None
     id: str
     type: str
     name: str

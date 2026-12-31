@@ -149,6 +149,7 @@ class Settings(BaseSettings):
     )
 
     # ---- Search behavior ----
+    CATALOG_EVIDENCE_ENABLED: bool = False
     SEARCH_DEFAULT_MODE: SearchMode = Field(
         default=SearchMode.hybrid,
         validation_alias=AliasChoices("SEARCH_DEFAULT_MODE", "search_default_mode"),
