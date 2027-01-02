@@ -27,7 +27,7 @@ def _filter_ready_hits(db: Session, hits: List[Hit]) -> List[Hit]:
     if not hits:
         return hits
 
-    ids = [h.entity_id for h in hits]
+    ids = [h["entity_id"] for h in hits]
     rows = (
         db.query(Entity.uid, Entity.gateway_registered_at, Entity.gateway_error)
         .filter(Entity.uid.in_(ids))
@@ -39,7 +39,7 @@ def _filter_ready_hits(db: Session, hits: List[Hit]) -> List[Hit]:
         if (getattr(r, "gateway_registered_at", None) is not None)
         and (getattr(r, "gateway_error", None) is None)
     }
-    return [h for h in hits if h.entity_id in ready_ids]
+    return [h for h in hits if h["entity_id"] in ready_ids]
 
 
 def _ready_filter_query(qb, include_pending: bool):
@@ -119,7 +119,7 @@ def run_pgtrgm(
     Adapts args to backend API and (optionally) enforces READY-only.
     """
     if pgtrgm_backend is None:
-        return []
+        raise ConnectionError("pg_trgm backend unavailable")
 
     # Build backend filters (pgtrgm backend expects a single 'type' value, not a list)
     filters: Dict = {
@@ -132,11 +132,7 @@ def run_pgtrgm(
     # k is the top-k target (backend expands internally)
     k = max(int(limit), 1)
 
-    try:
-        hits: List[Hit] = pgtrgm_backend.search(q=q, filters=filters, k=k, db=db)
-    except Exception:
-        # Defensive: never let backend errors bubble up to the route
-        hits = []
+    hits: List[Hit] = pgtrgm_backend.search(q=q, filters=filters, k=k, db=db)
 
     if not include_pending:
         hits = _filter_ready_hits(db, hits)

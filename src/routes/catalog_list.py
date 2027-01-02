@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session
 
 from src.db import get_db
 from src.models import Entity
-from src.services import sync_state
+from src.config import settings
+from src.services import catalog_evidence, sync_state
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
 
@@ -75,6 +76,9 @@ def list_catalog(
         Entity.entity_key,
     )
 
+    if settings.CATALOG_EVIDENCE_ENABLED:
+        base = base.add_columns(Entity.content_hash, Entity.origin, Entity.tenant_id)
+
     if type and type.lower() != "any":
         base = base.filter(Entity.type == type)
 
@@ -122,6 +126,11 @@ def list_catalog(
         }
         for r in rows
     ]
+
+    if settings.CATALOG_EVIDENCE_ENABLED:
+        evidence = catalog_evidence.lookup(db, rows)
+        for item in items:
+            item["evidence"] = evidence[item["id"]].model_dump(mode="json")
 
     response.headers["Cache-Control"] = _NO_STORE
     return {

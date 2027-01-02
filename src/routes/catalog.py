@@ -20,7 +20,7 @@ from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse, JSONResponse
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -32,9 +32,10 @@ from ..utils.tools import install_inline_manifest  # inline install shortcut (sk
 
 # Search plumbing (interfaces + backends)
 from ..services.search import ranker, util  # type: ignore
-from ..services import install  # Standard DB-backed install
+from ..services import catalog_evidence, install  # Standard DB-backed install
 # Vector singleton + helpers (lexical is dispatched via engine.run_keyword instead).
 from ..services.search import (  # type: ignore
+    NullVectorBackend,
     vector_backend as vector,
     embedder,
     blobstore,
@@ -160,6 +161,11 @@ def search_catalog(
         )
     except HTTPException:
         raise
+    except (TimeoutError, PoolTimeout, ConnectionError) as exc:
+        reason = "BackendUnavailable" if isinstance(exc, ConnectionError) else "QueryTimeout"
+        raise HTTPException(
+            status_code=503, detail={"error": "SearchFailed", "reason": reason}
+        ) from exc
     except DBAPIError as exc:
         # Distinguish cancellation / missing schema from a legitimate empty search.
         # Avoid dumping SQL or query content from the database exception.
@@ -244,6 +250,8 @@ def _search_catalog_impl(
     # Vector (ANN) unless keyword-only — restore v0.1.4 behavior
     vec_hits: List[Dict[str, Any]] = []
     if mode != schemas.SearchMode.keyword:
+        if isinstance(vector, NullVectorBackend) and settings.SEARCH_VECTOR_BACKEND != "none":
+            raise ConnectionError("vector backend unavailable")
         q_vec = embedder.encode([q])[0]
         vec_kwargs = dict(base_filters)
         name = getattr(getattr(vector, "__class__", object), "__name__", "")
@@ -265,14 +273,29 @@ def _search_catalog_impl(
     merged = ranker.merge_and_score(lex_hits, vec_hits)
 
     # Optional rerank (top-50 → top-N)
-    top_hits = _maybe_rerank(q, merged[: max(limit, POOL_K)], rerank_mode)[:limit]
+    ranked = _maybe_rerank(q, merged[: max(limit, POOL_K)], rerank_mode)
+    total = util.estimate_total(lex_hits, vec_hits)
+    if settings.CATALOG_EVIDENCE_ENABLED:
+        # Keep these ORM rows alive for serialize_hit(), including the manifest hash
+        # that was checked. The identity map then supplies the same version.
+        ids = [hit["entity_id"] for hit in ranked]
+        entities = db.query(Entity).filter(Entity.uid.in_(ids)).all() if ids else []
+        evidence = catalog_evidence.lookup(db, entities)
+        distinct = list(catalog_evidence.unique_hits(ranked, evidence))
+        total -= len(ranked) - len(distinct)
+        ranked = distinct
+    top_hits = ranked[:limit]
 
     # Optional RAG reasons (short, cached)
     if with_rag:
         _maybe_add_fit_reasons(q, top_hits)
 
     items = [schemas.SearchItem(**util.serialize_hit(h, db=db, with_snippets=with_snippets)) for h in top_hits]
-    total = util.estimate_total(lex_hits, vec_hits)
+    if settings.CATALOG_EVIDENCE_ENABLED:
+        for item in items:
+            item.evidence = evidence.get(item.id, schemas.CatalogEvidence(status="untested"))
+        result = schemas.SearchResponse(items=items, total=total)
+        return JSONResponse(result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     # ETag + short cache (safe for public search)
     etag_key = json.dumps(
@@ -295,7 +318,9 @@ def _search_catalog_impl(
             "Cache-Control": "public, max-age=60",
         })
 
-    payload = schemas.SearchResponse(items=items, total=total).model_dump()
+    payload = schemas.SearchResponse(items=items, total=total).model_dump(
+        exclude={"items": {"__all__": {"evidence"}}}
+    )
     return JSONResponse(payload, headers={
         "ETag": etag,
         "Cache-Control": "public, max-age=60",
@@ -305,17 +330,18 @@ def _search_catalog_impl(
 @router.get(
     "/entities/{entity_id}",
     response_model=schemas.EntityDetail,
+    response_model_exclude_unset=True,
     summary="Fetch full manifest metadata for a specific catalog entity",
 )
 def get_entity(
     entity_id: str,
     db: Session = Depends(get_db),
-) -> schemas.EntityDetail:
+) -> schemas.EntityDetail | JSONResponse:
     entity = db.get(Entity, entity_id)
     if not entity:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entity not found")
 
-    return schemas.EntityDetail(
+    detail = schemas.EntityDetail(
         id=entity.uid,
         type=entity.type,
         name=entity.name,
@@ -334,6 +360,10 @@ def get_entity(
         created_at=entity.created_at,
         updated_at=entity.updated_at,
     )
+    if settings.CATALOG_EVIDENCE_ENABLED:
+        detail.evidence = catalog_evidence.lookup(db, [entity])[entity.uid]
+        return JSONResponse(detail.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+    return detail
 
 
 @router.post(
